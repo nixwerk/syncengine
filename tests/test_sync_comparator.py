@@ -1,5 +1,6 @@
 """Tests for the FileComparator class."""
 
+import hashlib
 import time
 from pathlib import Path
 from unittest.mock import Mock
@@ -174,11 +175,15 @@ class TestCompareExistingFiles:
             relative_path=relative_path,
         )
 
-    def test_same_size_files_skip(self):
-        """Files with same size should be skipped (considered identical)."""
+    def test_same_size_files_skip(self, tmp_path):
+        """Files with matching content hashes should be skipped."""
         comparator = FileComparator(SyncMode.TWO_WAY)
-        local_file = self._create_local_file(size=100)
+        content = b"x" * 100
+        source_path = tmp_path / "test.txt"
+        source_path.write_bytes(content)
+        local_file = SourceFile.from_path(source_path, tmp_path)
         remote_file = self._create_remote_file(size=100)
+        remote_file.entry.hash = hashlib.md5(content).hexdigest()
 
         decision = comparator._compare_existing_files(
             "test.txt", local_file, remote_file

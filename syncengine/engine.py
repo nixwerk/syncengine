@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Callable, Optional
 from .comparator import FileComparator, SyncAction, SyncDecision
 from .concurrency import ConcurrencyLimits, SyncPauseController
 from .constants import (
+    DEFAULT_BATCH_SIZE,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MAX_RETRIES,
     DEFAULT_MULTIPART_THRESHOLD,
@@ -21,6 +22,7 @@ from .constants import (
     FUTURE_RESULT_TIMEOUT,
     format_size,
 )
+from .executor import NullProgressSink, ProgressBarSink, ProgressSink, SyncExecutor
 from .models import FileEntry, SyncConfig
 from .modes import SyncMode
 from .operations import SyncOperations
@@ -34,15 +36,26 @@ from .protocols import (
     OutputHandlerProtocol,
     ProgressBarFactoryProtocol,
     SpinnerFactoryProtocol,
+    StorageCapabilities,
     StorageClientProtocol,
+    StorageNotFoundError,
+    StorageRateLimitError,
+    StorageTransientError,
+    get_storage_capabilities,
 )
-from .scanner import DestinationFile, DirectoryScanner, SourceFile
-from .state import (
-    SyncStateManager,
-    build_destination_tree_from_files,
-    build_source_tree_from_files,
-    validate_state_against_current_files,
+from .results import OperationResult, OperationStatus, SyncResult
+from .run_context import SyncRunContext, SyncRunOptions
+from .scanner import (
+    DestinationFile,
+    DirectoryScanner,
+    ScanIssue,
+    ScanResult,
+    SourceFile,
 )
+from .state import DestinationTree, SourceTree, SyncStateManager
+from .strategies.incremental import IncrementalSyncStrategy
+from .strategies.streaming import StreamingSyncStrategy
+from .strategies.traditional import TraditionalSyncStrategy
 
 if TYPE_CHECKING:
     from .modes import InitialSyncPreference
@@ -66,13 +79,14 @@ class SyncEngine:
 
     Attributes:
         client: Storage API client implementing StorageClientProtocol
+        storage_capabilities: Adapter capabilities with legacy defaults
         output: Output handler for displaying progress/status
         operations: Sync operations handler
         state_manager: State manager for tracking sync history
         pause_controller: Controller for pause/resume/cancel operations
         concurrency_limits: Concurrency limits for transfers and operations
         entries_manager_factory: Factory function to create FileEntriesManager instances
-        spinner_factory: Factory for creating progress spinners
+        spinner_factory: Factory for progress during remote scans
         progress_bar_factory: Factory for creating progress bars
     """
 
@@ -93,35 +107,40 @@ class SyncEngine:
         """Initialize sync engine.
 
         Args:
-            client: Storage API client implementing StorageClientProtocol
-            entries_manager_factory: Factory function that creates a
-                FileEntriesManagerProtocol
-                instance. Signature: (client, storage_id) -> FileEntriesManagerProtocol
-            output: Output handler for displaying progress/status.
-                If None, DefaultOutputHandler is used.
-            state_manager: Optional state manager for tracking sync history.
-                If None, a default one will be created for TWO_WAY mode.
-            pause_controller: Optional controller for pause/resume/cancel.
-                If None, a default one will be created.
-            concurrency_limits: Optional concurrency limits for operations.
-                Defaults to 10 transfers, 20 normal operations.
-            spinner_factory: Factory for creating progress spinners.
-                If None, NullSpinnerFactory is used (no spinners).
-            progress_bar_factory: Factory for creating progress bars.
-                If None, NullProgressBarFactory is used (no progress bars).
+            client: Storage API client implementing StorageClientProtocol.
+            entries_manager_factory: Factory for storage entry managers.
             config: Optional configuration for sync behavior.
-                If None, default SyncConfig is used.
+
+            spinner_factory: Optional factory for remote scan feedback.
         """
+        self.config = config if config is not None else SyncConfig()
         self.client = client
+        self.storage_capabilities: StorageCapabilities = get_storage_capabilities(
+            client
+        )
         self.entries_manager_factory = entries_manager_factory
         self.output = output or DefaultOutputHandler()
-        self.operations = SyncOperations(client)
-        self.state_manager = state_manager or SyncStateManager()
+        self.operations = SyncOperations(
+            client, local_trash_dir_name=self.config.local_trash_dir_name
+        )
+        self.state_manager = state_manager or SyncStateManager(
+            state_dir_name=self.config.state_dir_name or self.config.app_name
+        )
         self.pause_controller = pause_controller or SyncPauseController()
         self.concurrency_limits = concurrency_limits or ConcurrencyLimits()
         self.spinner_factory = spinner_factory or NullSpinnerFactory()
         self.progress_bar_factory = progress_bar_factory or NullProgressBarFactory()
-        self.config = config or SyncConfig()
+        self.incremental_strategy = IncrementalSyncStrategy()
+        self.streaming_strategy = StreamingSyncStrategy()
+        self.traditional_strategy = TraditionalSyncStrategy()
+
+    def _create_scanner(self, pair: Optional[SyncPair] = None) -> DirectoryScanner:
+        return DirectoryScanner(
+            ignore_patterns=pair.ignore if pair is not None else None,
+            exclude_dot_files=pair.exclude_dot_files if pair is not None else False,
+            ignore_file_name=self.config.ignore_file_name,
+            local_trash_dir_name=self.config.local_trash_dir_name,
+        )
 
     def pause(self) -> None:
         """Pause sync operations.
@@ -176,7 +195,7 @@ class SyncEngine:
         chunk_size: int = DEFAULT_CHUNK_SIZE,
         multipart_threshold: int = DEFAULT_MULTIPART_THRESHOLD,
         progress_callback: Optional[Callable[[int, int], None]] = None,
-        batch_size: int = 50,
+        batch_size: int = DEFAULT_BATCH_SIZE,
         use_streaming: bool = True,
         max_workers: int = 1,
         start_delay: float = 0.0,
@@ -186,6 +205,7 @@ class SyncEngine:
         force_upload: bool = False,
         force_download: bool = False,
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> dict:
         """Sync a single sync pair.
 
@@ -210,6 +230,7 @@ class SyncEngine:
                          files (bypasses hash/size comparison). Useful for replace
                          operations. Works with SOURCE_TO_DESTINATION, SOURCE_BACKUP,
                          and TWO_WAY modes.
+            force_upload_paths: Relative paths to upload regardless of comparison.
             force_download: If True, download all destination files even if they
                            match local files (bypasses hash/size comparison). Works
                            with DESTINATION_TO_SOURCE, DESTINATION_BACKUP, and
@@ -229,30 +250,52 @@ class SyncEngine:
         Returns:
             Dictionary with sync statistics
 
-        Examples:
-            >>> engine = SyncEngine(client)
-            >>> pair = SyncPair(Path("/local"), "/remote", SyncMode.TWO_WAY)
-            >>> stats = engine.sync_pair(pair, dry_run=True)
-            >>> print(f"Would upload {stats['uploads']} files")
-
-            >>> # Force upload all files (replace existing)
-            >>> stats = engine.sync_pair(pair, force_upload=True)
-            >>> print(f"Uploaded {stats['uploads']} files")
-
-            >>> # Safe vault restoration (destination is authoritative)
-            >>> from syncengine import InitialSyncPreference
-            >>> stats = engine.sync_pair(
-            ...     pair,
-            ...     initial_sync_preference=InitialSyncPreference.DESTINATION_WINS
-            ... )
+        Examples (illustrative; see docs/quickstart.rst for executable setup):
+            engine = SyncEngine(
+                client=storage_client,
+                entries_manager_factory=entries_manager_factory,
+            )
+            pair = SyncPair(
+                source=Path("/local"),
+                destination="archive",
+                sync_mode=SyncMode.SOURCE_TO_DESTINATION,
+            )
+            stats = engine.sync_pair(pair, dry_run=True)
         """
         # Default to MERGE for safer initial sync behavior
-        # Track whether user explicitly set preference (for risk warnings)
         user_set_preference = initial_sync_preference is not None
         if initial_sync_preference is None and pair.sync_mode == SyncMode.TWO_WAY:
             from .modes import InitialSyncPreference
 
             initial_sync_preference = InitialSyncPreference.MERGE
+
+        options = SyncRunOptions(
+            dry_run=dry_run,
+            chunk_size=chunk_size,
+            multipart_threshold=multipart_threshold,
+            batch_size=batch_size,
+            max_workers=max_workers,
+            start_delay=start_delay,
+            force_upload=force_upload,
+            force_download=force_download,
+            files_to_skip=frozenset(files_to_skip or ()),
+            file_renames=file_renames or {},
+            initial_sync_preference=initial_sync_preference,
+            progress_callback=progress_callback,
+            use_streaming=use_streaming,
+            force_upload_paths=frozenset(force_upload_paths or ()),
+        )
+
+        incremental_modes = {SyncMode.SOURCE_TO_DESTINATION, SyncMode.SOURCE_BACKUP}
+        if pair.sync_mode not in incremental_modes:
+            if options.files_to_skip:
+                raise ValueError(
+                    f"files_to_skip is not supported with {pair.sync_mode.value}"
+                )
+            if options.file_renames:
+                raise ValueError(
+                    f"file_renames is not supported with {pair.sync_mode.value}"
+                )
 
         # Validate local directory exists
         if not pair.source.exists():
@@ -260,14 +303,22 @@ class SyncEngine:
         if not pair.source.is_dir():
             raise ValueError(f"Local path is not a directory: {pair.source}")
 
+        context = SyncRunContext(
+            pair=pair,
+            options=options,
+            scanner=self._create_scanner(pair),
+            state_manager=self.state_manager,
+            progress=sync_progress_tracker,
+            user_set_initial_sync_preference=user_set_preference,
+        )
         if not self.output.quiet:
             self.output.info(f"Syncing: {pair.source} <-> {pair.destination}")
             self.output.info(f"Mode: {pair.sync_mode.value}")
-            if dry_run:
+            if options.dry_run:
                 self.output.info("Dry run: No changes will be made")
-            if use_streaming and not dry_run:
+            if options.use_streaming and not options.dry_run:
                 self.output.info(
-                    f"Streaming mode: Processing in batches of {batch_size}"
+                    f"Streaming mode: Processing in batches of {options.batch_size}"
                 )
             self.output.print("")
 
@@ -275,798 +326,10 @@ class SyncEngine:
         # For SOURCE_TO_DESTINATION and SOURCE_BACKUP, use incremental mode
         # (even for dry-run) to avoid scanning huge directories upfront
         if pair.sync_mode in (SyncMode.SOURCE_TO_DESTINATION, SyncMode.SOURCE_BACKUP):
-            # Use incremental mode for local-to-cloud (works for both dry-run and real)
-            return self._sync_pair_incremental(
-                pair,
-                dry_run,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                batch_size,
-                max_workers,
-                start_delay,
-                sync_progress_tracker,
-                files_to_skip,
-                file_renames,
-                force_upload,
-                initial_sync_preference,
-            )
-        elif use_streaming and not dry_run and pair.sync_mode.requires_destination_scan:
-            # Use streaming mode for other modes (not dry-run)
-            return self._sync_pair_streaming(
-                pair,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                batch_size,
-                max_workers,
-                start_delay,
-                sync_progress_tracker,
-                force_upload,
-                force_download,
-                initial_sync_preference,
-            )
-        else:
-            # Use traditional mode (scan all files upfront)
-            return self._sync_pair_traditional(
-                pair,
-                dry_run,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                max_workers,
-                start_delay,
-                sync_progress_tracker,
-                force_upload,
-                force_download,
-                initial_sync_preference,
-                user_set_preference,
-            )
-
-    def _sync_pair_traditional(  # noqa: C901
-        self,
-        pair: SyncPair,
-        dry_run: bool,
-        chunk_size: int,
-        multipart_threshold: int,
-        progress_callback: Optional[Callable[[int, int], None]],
-        max_workers: int,
-        start_delay: float = 0.0,
-        sync_progress_tracker: Optional[SyncProgressTracker] = None,
-        force_upload: bool = False,
-        force_download: bool = False,
-        initial_sync_preference: Optional["InitialSyncPreference"] = None,
-        user_set_preference: bool = True,
-    ) -> dict:
-        """Traditional sync: scan all files upfront, then process.
-
-        Args:
-            pair: Sync pair to synchronize
-            dry_run: If True, only show what would be done
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart upload
-            progress_callback: Optional callback for progress updates
-            max_workers: Number of parallel workers
-            start_delay: Delay in seconds between starting each parallel operation
-            sync_progress_tracker: Optional progress tracker (disables spinners)
-            force_upload: If True, bypass hash/size comparison and upload all files
-            force_download: If True, bypass hash/size comparison and download all files
-            initial_sync_preference: How to handle initial TWO_WAY sync
-
-        Returns:
-            Dictionary with sync statistics
-        """
-        # Load previous sync state for TWO_WAY mode (for deletion and rename detection)
-        previous_synced_files: set[str] = set()
-        previous_local_tree = None
-        previous_remote_tree = None
-        state = None
-        is_initial_sync = False
-
-        if pair.sync_mode == SyncMode.TWO_WAY:
-            state = self.state_manager.load_state(
-                pair.source, pair.destination, pair.storage_id
-            )
-            if state:
-                previous_synced_files = state.synced_files
-                previous_local_tree = state.source_tree
-                previous_remote_tree = state.destination_tree
-                logger.debug(
-                    f"Loaded previous sync state with "
-                    f"{len(previous_synced_files)} files, "
-                    f"local_tree: {state.source_tree.size}, "
-                    f"remote_tree: {state.destination_tree.size}"
-                )
-            else:
-                is_initial_sync = True
-                logger.debug("No previous state found - this is an initial sync")
-
-        # Step 1: Scan files
-        # Skip internal Progress spinner if external tracker is managing display
-        if sync_progress_tracker:
-            # Scan without Rich progress (external display is active)
-            local_files = []
-            remote_files = []
-
-            if pair.sync_mode.requires_source_scan:
-                scanner = DirectoryScanner(
-                    ignore_patterns=pair.ignore,
-                    exclude_dot_files=pair.exclude_dot_files,
-                )
-                local_files = scanner.scan_source(pair.source)
-                logger.debug(f"Found {len(local_files)} local file(s)")
-
-            if pair.sync_mode.requires_destination_scan:
-                remote_files = self._scan_remote(pair)
-                logger.debug(f"Found {len(remote_files)} remote file(s)")
-        else:
-            # Use progress indicator for scanning
-            with self.progress_bar_factory.create_progress_bar() as progress:
-                # Scan local files
-                if pair.sync_mode.requires_source_scan:
-                    task = progress.add_task("Scanning local directory...", total=None)
-                    scanner = DirectoryScanner(
-                        ignore_patterns=pair.ignore,
-                        exclude_dot_files=pair.exclude_dot_files,
-                    )
-                    local_files = scanner.scan_source(pair.source)
-                    progress.update(
-                        task, description=f"Found {len(local_files)} local file(s)"
-                    )
-                else:
-                    local_files = []
-
-                # Scan remote files
-                if pair.sync_mode.requires_destination_scan:
-                    task = progress.add_task("Scanning remote directory...", total=None)
-                    remote_files = self._scan_remote(pair)
-                    progress.update(
-                        task, description=f"Found {len(remote_files)} remote file(s)"
-                    )
-                else:
-                    remote_files = []
-
-        # Build dictionaries for comparison
-        local_file_map = {f.relative_path: f for f in local_files}
-        remote_file_map = {f.relative_path: f for f in remote_files}
-
-        # Check for risky initial sync patterns and warn user
-        self._check_initial_sync_risks(
-            pair, local_files, remote_files, is_initial_sync, user_set_preference
-        )
-
-        # Validate state against current files (if state was loaded)
-        if pair.sync_mode == SyncMode.TWO_WAY and state:
-            validated_synced_files = validate_state_against_current_files(
-                state, local_file_map, remote_file_map
-            )
-            # Replace previous_synced_files with validated set
-            previous_synced_files = validated_synced_files
-
-        # Step 2: Compare files and determine actions (with rename detection)
-        comparator = FileComparator(
-            pair.sync_mode,
-            previous_synced_files,
-            previous_local_tree,
-            previous_remote_tree,
-            force_upload,
-            force_download,
-            is_initial_sync,
-            initial_sync_preference,
-            comparison_mode=self.config.comparison_mode,
-        )
-        decisions = comparator.compare_files(local_file_map, remote_file_map)
-
-        # Step 3: Display plan
-        stats = self._categorize_decisions(decisions)
-        self._display_sync_plan(stats, decisions, dry_run)
-
-        # Step 4: Handle conflicts if any
-        if stats["conflicts"] > 0 and not dry_run:
-            decisions = self._handle_conflicts(decisions)
-            # Recalculate stats after conflict resolution
-            stats = self._categorize_decisions(decisions)
-
-        # Step 5: Execute actions
-        if not dry_run:
-            self._execute_decisions(
-                decisions,
-                pair,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                max_workers,
-                start_delay,
-            )
-
-            # Save sync state after successful sync (for TWO_WAY mode)
-            if pair.sync_mode == SyncMode.TWO_WAY:
-                # After sync, the synced files are those that exist in both
-                # locations. This includes: files that already existed, newly
-                # uploaded, newly downloaded.
-                # But excludes: deleted files (both local and remote deletions)
-                # and FAILED operations (uploads/downloads that threw exceptions)
-
-                if self.config.verify_operations:
-                    # SAFE MODE: Rescan and verify that operations actually
-                    # succeeded
-                    # Build full tree state for v2 format
-                    # IMPORTANT: We need to rescan local files AFTER downloads
-                    # to capture newly downloaded files in the source_tree.
-                    # The original local_files was scanned before downloads,
-                    # so it won't include downloaded files.
-                    scanner = DirectoryScanner(
-                        ignore_patterns=pair.ignore,
-                        exclude_dot_files=pair.exclude_dot_files,
-                    )
-                    local_files_after_sync = scanner.scan_source(pair.source)
-
-                    # Similarly, rescan remote files AFTER uploads to verify
-                    # they succeeded. This allows us to detect failed uploads.
-                    remote_files_after_sync = self._scan_remote(pair)
-
-                    # Build maps for quick lookup
-                    local_file_map_after_sync = {
-                        f.relative_path: f for f in local_files_after_sync
-                    }
-                    remote_file_map_after_sync = {
-                        f.relative_path: f for f in remote_files_after_sync
-                    }
-
-                    # Determine which files are actually synced by verifying they exist
-                    # in both locations after sync operations
-                    current_synced_files: set[str] = set()
-                    synced_local_files = []
-                    synced_remote_files = []
-
-                    for decision in decisions:
-                        if decision.action == SyncAction.SKIP:
-                            # Files that were already in sync
-                            current_synced_files.add(decision.relative_path)
-                            if decision.relative_path in local_file_map_after_sync:
-                                synced_local_files.append(
-                                    local_file_map_after_sync[decision.relative_path]
-                                )
-                            if decision.relative_path in remote_file_map_after_sync:
-                                synced_remote_files.append(
-                                    remote_file_map_after_sync[decision.relative_path]
-                                )
-                        elif decision.action == SyncAction.UPLOAD:
-                            # Files uploaded to remote - verify both local
-                            # and remote files exist
-                            local_exists = (
-                                decision.relative_path in local_file_map_after_sync
-                            )
-                            remote_exists = (
-                                decision.relative_path in remote_file_map_after_sync
-                            )
-
-                            if local_exists and remote_exists:
-                                # Upload succeeded - file exists on both sides
-                                current_synced_files.add(decision.relative_path)
-                                synced_local_files.append(
-                                    local_file_map_after_sync[decision.relative_path]
-                                )
-                                synced_remote_files.append(
-                                    remote_file_map_after_sync[decision.relative_path]
-                                )
-                            elif local_exists:
-                                # Upload failed but local file still exists
-                                # Add to local tree but NOT to synced files
-                                # or remote tree
-                                synced_local_files.append(
-                                    local_file_map_after_sync[decision.relative_path]
-                                )
-                                logger.warning(
-                                    f"Upload of {decision.relative_path} failed "
-                                    f"(local_exists={local_exists}, "
-                                    f"remote_exists={remote_exists}) "
-                                    "- will retry on next sync"
-                                )
-                            else:
-                                # Both missing - something is very wrong
-                                logger.warning(
-                                    f"Upload of {decision.relative_path} failed "
-                                    f"(local_exists={local_exists}, "
-                                    f"remote_exists={remote_exists}) "
-                                    "- local file also missing"
-                                )
-                        elif decision.action == SyncAction.DOWNLOAD:
-                            # Files downloaded to local - verify both local
-                            # and remote files exist
-                            local_exists = (
-                                decision.relative_path in local_file_map_after_sync
-                            )
-                            remote_exists = (
-                                decision.relative_path in remote_file_map_after_sync
-                            )
-
-                            if local_exists and remote_exists:
-                                # Download succeeded - file exists on both sides
-                                current_synced_files.add(decision.relative_path)
-                                synced_local_files.append(
-                                    local_file_map_after_sync[decision.relative_path]
-                                )
-                                synced_remote_files.append(
-                                    remote_file_map_after_sync[decision.relative_path]
-                                )
-                            elif remote_exists:
-                                # Download failed but remote file still exists
-                                # Add to remote tree but NOT to synced files
-                                # or local tree
-                                synced_remote_files.append(
-                                    remote_file_map_after_sync[decision.relative_path]
-                                )
-                                logger.warning(
-                                    f"Download of {decision.relative_path} "
-                                    f"failed (local_exists={local_exists}, "
-                                    f"remote_exists={remote_exists}) "
-                                    "- will retry on next sync"
-                                )
-                            else:
-                                # Both missing - something is very wrong
-                                logger.warning(
-                                    f"Download of {decision.relative_path} "
-                                    f"failed (local_exists={local_exists}, "
-                                    f"remote_exists={remote_exists}) "
-                                    "- remote file also missing"
-                                )
-                        # DELETE_SOURCE/DELETE_DESTINATION are NOT added
-                        # (no longer exist)
-
-                    local_tree = build_source_tree_from_files(synced_local_files)
-                    remote_tree = build_destination_tree_from_files(synced_remote_files)
-                else:
-                    # FAST MODE: Assume operations succeeded without verification
-                    # This is the old behavior - faster but less safe
-                    current_synced_files = {
-                        decision.relative_path
-                        for decision in decisions
-                        if decision.action
-                        in (SyncAction.SKIP, SyncAction.UPLOAD, SyncAction.DOWNLOAD)
-                    }
-                    local_tree = build_source_tree_from_files(local_files)
-                    remote_tree = build_destination_tree_from_files(remote_files)
-
-                self.state_manager.save_state(
-                    pair.source,
-                    pair.destination,
-                    synced_files=current_synced_files,
-                    source_tree=local_tree,
-                    destination_tree=remote_tree,
-                    storage_id=pair.storage_id,
-                )
-                logger.debug(
-                    f"Saved sync state with {len(current_synced_files)} files "
-                    f"(local_tree: {local_tree.size}, remote_tree: {remote_tree.size})"
-                )
-
-        # Step 6: Display summary
-        if not self.output.quiet:
-            self._display_summary(stats, dry_run)
-
-        return stats
-
-    def _sync_pair_streaming(
-        self,
-        pair: SyncPair,
-        chunk_size: int,
-        multipart_threshold: int,
-        progress_callback: Optional[Callable[[int, int], None]],
-        batch_size: int,
-        max_workers: int,
-        start_delay: float = 0.0,
-        sync_progress_tracker: Optional[SyncProgressTracker] = None,
-        force_upload: bool = False,
-        force_download: bool = False,
-        initial_sync_preference: Optional["InitialSyncPreference"] = None,
-    ) -> dict:
-        """Streaming sync: process files in batches as they're discovered.
-
-        This mode processes remote files in batches, executing actions immediately
-        without waiting for all files to be scanned first. This provides better
-        performance and user experience for large cloud directories.
-
-        Args:
-            pair: Sync pair to synchronize
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart upload
-            progress_callback: Optional callback for progress updates
-            batch_size: Number of files per batch
-            max_workers: Number of parallel workers
-            start_delay: Delay in seconds between starting each parallel operation
-            sync_progress_tracker: Optional progress tracker (disables spinners)
-            force_upload: If True, bypass hash/size comparison and upload all files
-            force_download: If True, bypass hash/size comparison and download all files
-
-        Returns:
-            Dictionary with sync statistics
-        """
-        start_time = time.time()
-        logger.debug(f"Starting streaming sync at {start_time:.2f}")
-
-        # Load previous sync state for TWO_WAY mode (for deletion detection)
-        previous_synced_files: set[str] = set()
-        previous_local_tree = None
-        previous_remote_tree = None
-        state = None
-        is_initial_sync = False
-
-        if pair.sync_mode == SyncMode.TWO_WAY:
-            state = self.state_manager.load_state(
-                pair.source, pair.destination, pair.storage_id
-            )
-            if state:
-                previous_synced_files = state.synced_files
-                previous_local_tree = state.source_tree
-                previous_remote_tree = state.destination_tree
-                logger.debug(
-                    f"Loaded previous sync state with "
-                    f"{len(previous_synced_files)} files, "
-                    f"local_tree: {state.source_tree.size}, "
-                    f"remote_tree: {state.destination_tree.size}"
-                )
-            else:
-                # No previous state - this is initial sync
-                is_initial_sync = True
-                logger.debug("No previous sync state - this is an initial sync")
-
-        # Step 1: Scan local files if needed
-        local_files = self._scan_local_files_streaming(
-            pair, use_progress=sync_progress_tracker is None
-        )
-
-        # Build dictionary for comparison
-        local_file_map = {f.relative_path: f for f in local_files}
-
-        # Validate local files against state if we have state
-        # For streaming mode, we can only validate local files now.
-        # Remote validation happens incrementally as batches are processed.
-        if state and pair.sync_mode == SyncMode.TWO_WAY:
-            # For streaming, we validate only local side now
-            # Create a temporary empty remote map for local-side validation
-            validated_local_paths: set[str] = set()
-            for path in previous_synced_files:
-                # Check if local file still exists and matches state
-                if path in local_file_map:
-                    current_local = local_file_map[path]
-                    state_local = state.source_tree.get_by_path(path)
-
-                    if state_local:
-                        # Validate size and mtime
-                        size_matches = current_local.size == state_local.size
-                        mtime_matches = (
-                            abs(current_local.mtime - state_local.mtime) < 1.0
-                        )
-
-                        if size_matches and mtime_matches:
-                            # Local file still valid, keep in synced set for now
-                            # Final validation happens when we see the remote file
-                            validated_local_paths.add(path)
-                        else:
-                            logger.debug(
-                                f"Local file changed: {path} "
-                                f"(size: {state_local.size} -> {current_local.size}, "
-                                f"mtime: {state_local.mtime} -> {current_local.mtime})"
-                            )
-                    else:
-                        # State has v1 format, assume valid if exists
-                        validated_local_paths.add(path)
-                else:
-                    logger.debug(f"Local file deleted: {path}")
-
-            # Don't update previous_synced_files here - keep original set
-            # Comparator needs deleted files to trigger deletions
-            # It checks previous_synced_files against current files
-            original_synced_count = len(previous_synced_files)
-
-            if len(validated_local_paths) < original_synced_count:
-                invalidated = original_synced_count - len(validated_local_paths)
-                logger.info(
-                    f"Streaming mode local validation: "
-                    f"{len(validated_local_paths)} files still valid, "
-                    f"{invalidated} invalidated"
-                )
-
-        # Track statistics
-        stats = self._create_empty_stats()
-
-        # Track which remote files we've seen (for delete detection)
-        seen_remote_paths: set[str] = set()
-
-        # Track successfully synced files for state saving
-        synced_files: set[str] = set()
-
-        # Track synced file objects for building trees
-        synced_local_file_map: dict[str, SourceFile] = {}
-        synced_remote_file_map: dict[str, DestinationFile] = {}
-
-        # Step 2: Process remote files in batches
-        if pair.sync_mode.requires_destination_scan:
-            self._process_remote_batches_streaming(
-                pair=pair,
-                local_file_map=local_file_map,
-                seen_remote_paths=seen_remote_paths,
-                stats=stats,
-                chunk_size=chunk_size,
-                multipart_threshold=multipart_threshold,
-                progress_callback=progress_callback,
-                batch_size=batch_size,
-                max_workers=max_workers,
-                start_delay=start_delay,
-                previous_synced_files=previous_synced_files,
-                previous_local_tree=previous_local_tree,
-                previous_remote_tree=previous_remote_tree,
-                synced_files=synced_files,
-                synced_local_file_map=synced_local_file_map,
-                synced_remote_file_map=synced_remote_file_map,
-                force_upload=force_upload,
-                force_download=force_download,
-                is_initial_sync=is_initial_sync,
-                initial_sync_preference=initial_sync_preference,
-            )
-
-        # Step 3: Handle local-only files (files that don't exist remotely)
-        if pair.sync_mode.requires_source_scan:
-            self._process_local_only_files_streaming(
-                pair=pair,
-                local_files=local_files,
-                seen_remote_paths=seen_remote_paths,
-                stats=stats,
-                chunk_size=chunk_size,
-                multipart_threshold=multipart_threshold,
-                progress_callback=progress_callback,
-                max_workers=max_workers,
-                start_delay=start_delay,
-                previous_synced_files=previous_synced_files,
-                synced_files=synced_files,
-                synced_local_file_map=synced_local_file_map,
-                force_upload=force_upload,
-                force_download=force_download,
-                is_initial_sync=is_initial_sync,
-                initial_sync_preference=initial_sync_preference,
-            )
-
-        # Step 4: Save sync state after successful sync (for TWO_WAY mode)
-        if pair.sync_mode == SyncMode.TWO_WAY:
-            # If uploads happened, rescan remote to get uploaded file metadata
-            # This is needed to populate destination_tree for verification
-            if stats["uploads"] > 0 and synced_remote_file_map is not None:
-                remote_files_after = self._scan_remote(pair)
-                for remote_file in remote_files_after:
-                    if remote_file.relative_path in synced_files:
-                        synced_remote_file_map[remote_file.relative_path] = remote_file
-
-            # Build full tree state from tracked file objects
-            local_tree = build_source_tree_from_files(
-                list(synced_local_file_map.values())
-            )
-            remote_tree = build_destination_tree_from_files(
-                list(synced_remote_file_map.values())
-            )
-
-            self.state_manager.save_state(
-                pair.source,
-                pair.destination,
-                synced_files=synced_files,
-                source_tree=local_tree,
-                destination_tree=remote_tree,
-                storage_id=pair.storage_id,
-            )
-            logger.debug(
-                f"Saved sync state with {len(synced_files)} files "
-                f"(local_tree: {local_tree.size}, remote_tree: {remote_tree.size})"
-            )
-
-        # Step 5: Display summary
-        if not self.output.quiet:
-            self._display_summary(stats, dry_run=False)
-
-        return stats
-
-    def _sync_pair_incremental(
-        self,
-        pair: SyncPair,
-        dry_run: bool,
-        chunk_size: int,
-        multipart_threshold: int,
-        progress_callback: Optional[Callable[[int, int], None]],
-        batch_size: int,
-        max_workers: int,
-        start_delay: float = 0.0,
-        sync_progress_tracker: Optional[SyncProgressTracker] = None,
-        files_to_skip: Optional[set[str]] = None,
-        file_renames: Optional[dict[str, str]] = None,
-        force_upload: bool = False,
-        initial_sync_preference: Optional["InitialSyncPreference"] = None,
-    ) -> dict:
-        """Incremental sync: process directories level by level.
-
-        This mode is optimized for SOURCE_TO_DESTINATION and SOURCE_BACKUP sync modes
-        with huge local directories. Instead of scanning the entire local tree
-        upfront, it:
-        1. Scans one directory level at a time
-        2. Compares files with remote (if needed)
-        3. Uploads files immediately (or counts them for dry-run)
-        4. Then descends into subdirectories
-
-        This provides immediate feedback and avoids memory/time overhead of
-        scanning millions of files before starting any uploads.
-
-        Args:
-            pair: Sync pair to synchronize
-            dry_run: If True, only show what would be done without uploading
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart upload
-            progress_callback: Optional callback for progress updates (bytes)
-            batch_size: Number of files per batch (for parallel uploads)
-            max_workers: Number of parallel workers
-            start_delay: Delay in seconds between starting each parallel operation
-            sync_progress_tracker: Optional progress tracker for detailed events
-            files_to_skip: Optional set of relative paths to skip (duplicate
-                          handling)
-            file_renames: Optional dict mapping original paths to renamed paths
-            force_upload: If True, bypass hash/size comparison and upload all files
-
-        Returns:
-            Dictionary with sync statistics
-        """
-        start_time = time.time()
-        logger.debug(f"Starting incremental sync at {start_time:.2f}")
-
-        # Initialize skip/rename parameters
-        files_to_skip = files_to_skip or set()
-        file_renames = file_renames or {}
-
-        if not self.output.quiet:
-            mode_str = "dry-run " if dry_run else ""
-            self.output.info(
-                f"Using {mode_str}incremental sync mode (level-by-level)..."
-            )
-
-        # Initialize components
-        scanner = DirectoryScanner(
-            ignore_patterns=pair.ignore,
-            exclude_dot_files=pair.exclude_dot_files,
-        )
-        manager = self.entries_manager_factory(self.client, pair.storage_id)
-        logger.debug(f"FileEntriesManager created with storage_id={pair.storage_id}")
-        stats = self._create_empty_stats()
-
-        # Setup remote folder and get existing files
-        # When remote is "/" or empty, files sync directly to cloud root (folder_id=0)
-        # If pair.parent_id is set, use that directly instead of resolving path
-        if pair.parent_id is not None:
-            remote_folder_id = pair.parent_id
-            logger.debug(f"Using parent_id from pair: {remote_folder_id}")
-        else:
-            remote_folder_id = self._setup_incremental_remote(pair, manager, dry_run)
-        logger.debug(
-            f"Remote folder setup: remote='{pair.destination}', "
-            f"folder_id={remote_folder_id}, dry_run={dry_run}"
-        )
-
-        # Determine effective remote folder name for display
-        syncing_to_root = not pair.destination or pair.destination == "/"
-        effective_remote_name = "/ (root)" if syncing_to_root else pair.destination
-
-        # Show remote folder status to user
-        if not self.output.quiet:
-            if syncing_to_root:
-                # Syncing to root - folder_id is 0
-                self.output.success("Syncing directly to cloud root")
-            elif remote_folder_id is not None:
-                self.output.success(
-                    f"Remote folder '{effective_remote_name}' exists "
-                    f"(id: {remote_folder_id})"
-                )
-            else:
-                if dry_run:
-                    self.output.info(
-                        f"Remote folder '{effective_remote_name}' does not exist yet "
-                        "(will be created on actual sync)"
-                    )
-                else:
-                    self.output.info(
-                        f"Remote folder '{effective_remote_name}' will be created"
-                    )
-
-        remote_file_set, remote_file_ids, remote_file_sizes = self._get_remote_file_set(
-            pair, manager, remote_folder_id
-        )
-        logger.debug(
-            f"Remote file set: {len(remote_file_set)} files found in workspace "
-            f"{pair.storage_id}, folder_id={remote_folder_id}"
-        )
-
-        # Show remote file count to user
-        if not self.output.quiet:
-            if len(remote_file_set) > 0:
-                total_remote_size = sum(remote_file_sizes.values())
-                size_str = format_size(total_remote_size)
-                self.output.info(
-                    f"Found {len(remote_file_set)} file(s) already on remote "
-                    f"({size_str})"
-                )
-            else:
-                self.output.info("No files found on remote yet")
-            self.output.print("")  # Empty line for readability
-
-        # Track all local files seen (for deletion detection)
-        local_file_set: set[str] = set()
-
-        # Process directories using BFS
-        dirs_to_process = [pair.source]
-        total_files_processed = 0
-        total_dirs_processed = 0
-
-        while dirs_to_process:
-            if self.pause_controller.removed:
-                logger.debug("Sync cancelled")
-                break
-
-            current_dir = dirs_to_process.pop(0)
-            total_dirs_processed += 1
-
-            # Process single directory
-            dir_result = self._process_incremental_directory(
-                current_dir=current_dir,
-                pair=pair,
-                scanner=scanner,
-                remote_file_set=remote_file_set,
-                remote_file_sizes=remote_file_sizes,
-                stats=stats,
-                dry_run=dry_run,
-                chunk_size=chunk_size,
-                multipart_threshold=multipart_threshold,
-                progress_callback=progress_callback,
-                max_workers=max_workers,
-                start_delay=start_delay,
-                sync_progress_tracker=sync_progress_tracker,
-                files_to_skip=files_to_skip,
-                file_renames=file_renames,
-                force_upload=force_upload,
-            )
-
-            # Track local files seen
-            local_file_set.update(dir_result.get("local_files", []))
-
-            # Add subdirectories to queue
-            dirs_to_process.extend(dir_result["subdirs"])
-            total_files_processed += dir_result["files_count"]
-
-            # Log progress periodically
-            if total_dirs_processed % 100 == 0:
-                elapsed = time.time() - start_time
-                logger.debug(
-                    f"Progress: {total_dirs_processed} dirs, "
-                    f"{total_files_processed} files, "
-                    f"{stats['uploads']} uploads in {elapsed:.1f}s"
-                )
-
-        # Handle remote deletions for SOURCE_TO_DESTINATION mode
-        # (files that exist remotely but not locally should be deleted)
-        if pair.sync_mode == SyncMode.SOURCE_TO_DESTINATION:
-            files_to_delete = remote_file_set - local_file_set
-            if files_to_delete:
-                self._delete_remote_files_incremental(
-                    files_to_delete=files_to_delete,
-                    remote_file_ids=remote_file_ids,
-                    stats=stats,
-                    dry_run=dry_run,
-                )
-
-        # Display summary
-        elapsed = time.time() - start_time
-        logger.debug(
-            f"Incremental sync completed: {total_dirs_processed} dirs, "
-            f"{total_files_processed} files in {elapsed:.1f}s"
-        )
-
-        if not self.output.quiet:
-            self._display_summary(stats, dry_run=dry_run)
-
-        return stats
+            return self.incremental_strategy.sync_pair(self, context).to_dict()
+        if options.use_streaming and not options.dry_run:
+            return self.streaming_strategy.sync_pair(self, context).to_dict()
+        return self.traditional_strategy.sync_pair(self, context).to_dict()
 
     def _setup_incremental_remote(
         self, pair: SyncPair, manager: FileEntriesManagerProtocol, dry_run: bool
@@ -1138,32 +401,17 @@ class SyncEngine:
         pair: SyncPair,
         manager: FileEntriesManagerProtocol,
         remote_folder_id: Optional[int],
-    ) -> tuple[set[str], dict[str, int], dict[str, int]]:
-        """Get set of existing remote file paths for idempotency checking.
-
-        This is used by SOURCE_BACKUP and SOURCE_TO_DESTINATION modes to skip files
-        that already exist remotely (basic idempotency).
-
-        Args:
-            pair: Sync pair configuration
-            manager: File entries manager
-            remote_folder_id: Remote folder ID (None if folder doesn't exist yet)
-
-        Returns:
-            Tuple of (set of remote file paths, dict mapping paths to entry IDs,
-            dict mapping paths to file sizes)
-        """
+    ) -> tuple[set[str], dict[str, int], dict[str, int], bool]:
+        """List remote files and indicate whether the listing completed."""
         remote_file_set: set[str] = set()
         remote_file_ids: dict[str, int] = {}
         remote_file_sizes: dict[str, int] = {}
+        scan_complete = True
 
-        # Skip if remote folder doesn't exist yet (nothing to compare against)
         if remote_folder_id is None:
             logger.debug("Remote folder not found, skipping remote file scan")
-            return remote_file_set, remote_file_ids, remote_file_sizes
+            return remote_file_set, remote_file_ids, remote_file_sizes, scan_complete
 
-        # Both SOURCE_BACKUP and SOURCE_TO_DESTINATION need to check remote files
-        # for idempotency (to avoid re-uploading existing files)
         if pair.sync_mode in (SyncMode.SOURCE_BACKUP, SyncMode.SOURCE_TO_DESTINATION):
             try:
                 entries_with_paths = manager.get_all_recursive(
@@ -1173,16 +421,15 @@ class SyncEngine:
                 for entry, rel_path in entries_with_paths:
                     if entry.type != "folder":
                         remote_file_set.add(rel_path)
-                        # Store entry ID for potential deletion
                         remote_file_ids[rel_path] = entry.id
-                        # Store file size for change detection
                         if entry.file_size is not None:
                             remote_file_sizes[rel_path] = entry.file_size
-                logger.debug(f"Found {len(remote_file_set)} existing remote files")
-            except Exception as e:
-                logger.debug(f"Could not get remote files: {e}")
+                logger.debug("Found %d existing remote files", len(remote_file_set))
+            except Exception as error:
+                scan_complete = False
+                logger.warning("Could not complete remote file scan: %s", error)
 
-        return remote_file_set, remote_file_ids, remote_file_sizes
+        return remote_file_set, remote_file_ids, remote_file_sizes, scan_complete
 
     def _process_incremental_directory(
         self,
@@ -1202,6 +449,7 @@ class SyncEngine:
         files_to_skip: Optional[set[str]] = None,
         file_renames: Optional[dict[str, str]] = None,
         force_upload: bool = False,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> dict:
         """Process a single directory in incremental sync.
 
@@ -1227,7 +475,12 @@ class SyncEngine:
             Dictionary with 'subdirs' (list of Path), 'files_count' (int),
             and 'local_files' (list of relative paths)
         """
-        result: dict = {"subdirs": [], "files_count": 0, "local_files": []}
+        result: dict = {
+            "subdirs": [],
+            "files_count": 0,
+            "local_files": [],
+            "scan_complete": True,
+        }
 
         # Initialize skip/rename parameters
         files_to_skip = files_to_skip or set()
@@ -1246,10 +499,13 @@ class SyncEngine:
 
         # Scan directory
         try:
-            files, subdirs = scanner.scan_source_single_level(
+            scan_result, subdirs = scanner.scan_source_single_level_with_health(
                 current_dir, base_path=pair.source
             )
+            files = scan_result.files
+            result["scan_complete"] = scan_result.complete
         except (OSError, PermissionError) as e:
+            result["scan_complete"] = False
             logger.debug(f"Cannot scan {current_dir}: {e}")
             return result
 
@@ -1290,7 +546,12 @@ class SyncEngine:
 
         # Filter and process files
         upload_files, skipped_count = self._filter_files_for_upload(
-            files_after_skip, remote_file_set, remote_file_sizes, stats, force_upload
+            files_after_skip,
+            remote_file_set,
+            remote_file_sizes,
+            stats,
+            force_upload,
+            force_upload_paths,
         )
 
         # Notify tracker about skipped files
@@ -1345,6 +606,7 @@ class SyncEngine:
         remote_file_sizes: dict[str, int],
         stats: dict,
         force_upload: bool = False,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> tuple[list[SourceFile], int]:
         """Filter files that need to be uploaded.
 
@@ -1360,9 +622,10 @@ class SyncEngine:
         """
         upload_files = []
         skipped_count = 0
+        force_upload_paths = force_upload_paths or set()
 
         for local_file in files:
-            if force_upload:
+            if force_upload or local_file.relative_path in force_upload_paths:
                 # Force upload: upload all files regardless of remote state
                 upload_files.append(local_file)
             elif local_file.relative_path in remote_file_set:
@@ -1443,7 +706,10 @@ class SyncEngine:
             )
 
         if dry_run:
-            stats["uploads"] += len(upload_decisions)
+            for decision in upload_decisions:
+                SyncResult.record_into(
+                    stats, OperationResult(decision, OperationStatus.PLANNED)
+                )
             return
 
         # Notify tracker about batch start
@@ -1468,6 +734,8 @@ class SyncEngine:
         stats["uploads"] += uploaded_count
         stats["errors"] = stats.get("errors", 0) + batch_stats.get("errors", 0)
 
+        stats["skips"] += batch_stats.get("skips", 0)
+        stats["cancelled"] = stats.get("cancelled", 0) + batch_stats.get("cancelled", 0)
         # Notify tracker about batch complete
         if sync_progress_tracker:
             sync_progress_tracker.on_upload_batch_complete(rel_dir, uploaded_count)
@@ -1498,24 +766,44 @@ class SyncEngine:
             )
 
         if dry_run:
-            stats["deletes_remote"] += len(files_to_delete)
+            for rel_path in files_to_delete:
+                decision = SyncDecision(
+                    action=SyncAction.DELETE_DESTINATION,
+                    reason="Remote file not present locally",
+                    source_file=None,
+                    destination_file=None,
+                    relative_path=rel_path,
+                )
+                SyncResult.record_into(
+                    stats, OperationResult(decision, OperationStatus.PLANNED)
+                )
             return
 
-        # Delete each file
         deleted_count = 0
         for rel_path in files_to_delete:
+            decision = SyncDecision(
+                action=SyncAction.DELETE_DESTINATION,
+                reason="Remote file not present locally",
+                source_file=None,
+                destination_file=None,
+                relative_path=rel_path,
+            )
             entry_id = remote_file_ids.get(rel_path)
-            if entry_id:
+            if entry_id is None:
+                error = RuntimeError(f"No entry ID found for {rel_path}")
+                logger.warning("Cannot delete %s: %s", rel_path, error)
+                outcome = OperationResult(decision, OperationStatus.FAILED, error)
+            else:
                 try:
                     self.client.delete_file_entries([entry_id])
+                except Exception as error:
+                    logger.warning("Failed to delete %s: %s", rel_path, error)
+                    outcome = OperationResult(decision, OperationStatus.FAILED, error)
+                else:
                     deleted_count += 1
-                    logger.debug(f"Deleted remote file: {rel_path}")
-                except Exception as e:
-                    logger.warning(f"Failed to delete {rel_path}: {e}")
-            else:
-                logger.warning(f"No entry ID found for {rel_path}, cannot delete")
-
-        stats["deletes_remote"] = deleted_count
+                    logger.debug("Deleted remote file: %s", rel_path)
+                    outcome = OperationResult(decision, OperationStatus.SUCCESS)
+            SyncResult.record_into(stats, outcome)
 
         if not self.output.quiet and deleted_count > 0:
             self.output.info(f"  Deleted {deleted_count} remote file(s)")
@@ -1581,9 +869,7 @@ class SyncEngine:
                     start_delay,
                     sync_progress_tracker,
                 )
-                stats["uploads"] = batch_stats["uploads"]
-                stats["downloads"] = batch_stats["downloads"]
-                stats["errors"] = batch_stats.get("errors", 0)
+                stats.update(batch_stats)
             else:
                 # Sequential execution with progress tracking
                 for decision in actionable_decisions:
@@ -1602,46 +888,46 @@ class SyncEngine:
                         )
 
                         try:
-                            self._execute_single_decision(
+                            outcome = self._execute_single_decision(
                                 decision,
                                 pair,
                                 chunk_size,
                                 multipart_threshold,
                                 file_callback,
                             )
-                            stats["uploads"] += 1
-                            sync_progress_tracker.on_upload_file_complete(file_path)
-                        except Exception as e:
-                            stats["errors"] = stats.get("errors", 0) + 1
+                        except Exception as error:
+                            outcome = OperationResult(
+                                decision, OperationStatus.FAILED, error
+                            )
                             sync_progress_tracker.on_upload_file_error(
-                                file_path, str(e)
+                                file_path, str(error)
                             )
                             if not self.output.quiet:
                                 self.output.error(
-                                    f"Failed to sync {decision.relative_path}: {e}"
+                                    f"Failed to sync {decision.relative_path}: {error}"
                                 )
+                        SyncResult.record_into(stats, outcome)
+                        if outcome.status == OperationStatus.SUCCESS:
+                            sync_progress_tracker.on_upload_file_complete(file_path)
                     else:
                         # Non-upload decision
                         try:
-                            self._execute_single_decision(
+                            outcome = self._execute_single_decision(
                                 decision,
                                 pair,
                                 chunk_size,
                                 multipart_threshold,
                                 progress_callback,
                             )
-                            if decision.action == SyncAction.DOWNLOAD:
-                                stats["downloads"] += 1
-                            elif decision.action == SyncAction.DELETE_SOURCE:
-                                stats["deletes_local"] += 1
-                            elif decision.action == SyncAction.DELETE_DESTINATION:
-                                stats["deletes_remote"] += 1
-                        except Exception as e:
-                            stats["errors"] = stats.get("errors", 0) + 1
+                        except Exception as error:
+                            outcome = OperationResult(
+                                decision, OperationStatus.FAILED, error
+                            )
                             if not self.output.quiet:
                                 self.output.error(
-                                    f"Failed to sync {decision.relative_path}: {e}"
+                                    f"Failed to sync {decision.relative_path}: {error}"
                                 )
+                        SyncResult.record_into(stats, outcome)
         else:
             # No tracker - use original batch execution
             return self._execute_batch_decisions(
@@ -1666,181 +952,134 @@ class SyncEngine:
         start_delay: float,
         sync_progress_tracker: SyncProgressTracker,
     ) -> dict:
-        """Execute sync decisions in parallel with progress tracking.
-
-        This method handles Ctrl+C (KeyboardInterrupt) properly on Windows by using
-        timeouts on future.result() calls to periodically check for interrupts.
-
-        Args:
-            decisions: List of sync decisions to execute
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart uploads
-            max_workers: Number of parallel workers
-            start_delay: Delay in seconds between starting each parallel operation
-            sync_progress_tracker: Progress tracker for detailed events
-
-        Returns:
-            Dictionary with stats of successful operations
-        """
-        logger.debug(f"Executing {len(decisions)} actions with {max_workers} workers")
-
-        stats = {
-            "uploads": 0,
-            "downloads": 0,
-            "deletes_local": 0,
-            "deletes_remote": 0,
-            "errors": 0,
-        }
+        """Execute parallel decisions and aggregate their typed outcomes."""
+        logger.debug(
+            "Executing %s actions with %s workers", len(decisions), max_workers
+        )
+        stats = self._create_empty_stats()
 
         def execute_with_tracking(
             decision: SyncDecision,
             worker_delay: float,
-        ) -> tuple[str, float, bool, SyncAction]:
-            """Execute a single decision with progress tracking."""
+        ) -> tuple[str, float, OperationResult]:
             if self.pause_controller.removed:
-                return decision.relative_path, 0.0, False, decision.action
+                return (
+                    decision.relative_path,
+                    0.0,
+                    OperationResult(decision, OperationStatus.CANCELLED),
+                )
 
             if worker_delay > 0:
                 time.sleep(worker_delay)
 
             is_transfer = decision.action in [SyncAction.UPLOAD, SyncAction.DOWNLOAD]
             semaphore = self.concurrency_limits.get_semaphore_for_operation(is_transfer)
-
             file_path = decision.relative_path
             file_size = decision.source_file.size if decision.source_file else 0
 
-            # Notify file start for uploads
             if decision.action == SyncAction.UPLOAD:
                 sync_progress_tracker.on_upload_file_start(file_path, file_size)
-
-            # Create per-file callback for uploads
-            file_callback = None
-            if decision.action == SyncAction.UPLOAD:
                 file_callback = sync_progress_tracker.create_file_progress_callback(
                     file_path
                 )
+            else:
+                file_callback = None
 
             with semaphore:
                 start = time.time()
-                success = True
                 try:
-                    self._execute_single_decision(
+                    outcome = self._execute_single_decision(
                         decision,
                         pair,
                         chunk_size,
                         multipart_threshold,
                         file_callback,
                     )
-                    # Notify file complete for uploads
+                except Exception as error:
+                    outcome = OperationResult(decision, OperationStatus.FAILED, error)
                     if decision.action == SyncAction.UPLOAD:
-                        sync_progress_tracker.on_upload_file_complete(file_path)
-                except Exception as e:
-                    if decision.action == SyncAction.UPLOAD:
-                        sync_progress_tracker.on_upload_file_error(file_path, str(e))
+                        sync_progress_tracker.on_upload_file_error(
+                            file_path, str(error)
+                        )
                     if not self.output.quiet:
                         self.output.error(
-                            f"Error syncing {decision.relative_path}: {e}"
+                            f"Error syncing {decision.relative_path}: {error}"
                         )
-                    success = False
-                elapsed = time.time() - start
-                return decision.relative_path, elapsed, success, decision.action
+                else:
+                    if (
+                        decision.action == SyncAction.UPLOAD
+                        and outcome.status == OperationStatus.SUCCESS
+                    ):
+                        sync_progress_tracker.on_upload_file_complete(file_path)
+                return decision.relative_path, time.time() - start, outcome
 
         executor = ThreadPoolExecutor(max_workers=max_workers)
         try:
             futures: dict[Future, SyncDecision] = {
                 executor.submit(
-                    execute_with_tracking, decision, i * start_delay
+                    execute_with_tracking, decision, index * start_delay
                 ): decision
-                for i, decision in enumerate(decisions)
+                for index, decision in enumerate(decisions)
             }
-
-            # Process completed futures with timeout to allow Ctrl+C on Windows
-            pending = set(futures.keys())
+            pending = set(futures)
             while pending:
-                # Check for cancellation
                 if self.pause_controller.removed:
                     break
-
-                # Wait for any future with timeout to allow interrupt handling
                 done, pending = self._wait_for_futures_with_timeout(
                     pending, timeout=FUTURE_RESULT_TIMEOUT
                 )
-
                 for future in done:
                     try:
-                        path, elapsed, success, action = future.result(timeout=0)
-                        if success:
-                            if action == SyncAction.UPLOAD:
-                                stats["uploads"] += 1
-                            elif action == SyncAction.DOWNLOAD:
-                                stats["downloads"] += 1
-                            elif action == SyncAction.DELETE_SOURCE:
-                                stats["deletes_local"] += 1
-                            elif action == SyncAction.DELETE_DESTINATION:
-                                stats["deletes_remote"] += 1
-                        else:
-                            stats["errors"] += 1
-                    except Exception as e:
-                        stats["errors"] += 1
+                        _, _, outcome = future.result(timeout=0)
+                    except Exception as error:
+                        decision = futures[future]
+                        outcome = OperationResult(
+                            decision, OperationStatus.FAILED, error
+                        )
                         if not self.output.quiet:
                             self.output.error(
-                                f"Unexpected error in parallel execution: {e}"
+                                f"Unexpected error in parallel execution: {error}"
                             )
-
+                    SyncResult.record_into(stats, outcome)
         except KeyboardInterrupt:
             logger.debug("KeyboardInterrupt received, cancelling parallel execution")
             self.pause_controller.cancel()
             raise
         finally:
-            # Shutdown executor and cancel pending futures
             executor.shutdown(wait=False, cancel_futures=True)
 
         return stats
 
     def _scan_local_files_streaming(
-        self, pair: SyncPair, use_progress: bool = True
-    ) -> list:
-        """Scan local files for streaming sync mode.
+        self,
+        pair: SyncPair,
+        use_progress: bool = True,
+        scanner: Optional[DirectoryScanner] = None,
+    ) -> ScanResult[SourceFile]:
+        """Scan local files for streaming sync and retain scan health."""
 
-        Args:
-            pair: Sync pair configuration
-            use_progress: If True, show Rich progress spinner (default: True)
-
-        Returns:
-            List of local files
-        """
-        if not pair.sync_mode.requires_source_scan:
-            return []
-
-        scanner = DirectoryScanner(
-            ignore_patterns=pair.ignore,
-            exclude_dot_files=pair.exclude_dot_files,
-        )
-
+        scanner = scanner or self._create_scanner(pair)
         if use_progress:
-            # Use progress indicator
             with self.progress_bar_factory.create_progress_bar() as progress:
                 scan_start = time.time()
                 task = progress.add_task("Scanning local directory...", total=None)
-                local_files = scanner.scan_source(pair.source)
+                scan_result = scanner.scan_source_with_health(pair.source)
                 scan_elapsed = time.time() - scan_start
                 progress.update(
-                    task, description=f"Found {len(local_files)} local file(s)"
+                    task,
+                    description=f"Found {len(scan_result.files)} local file(s)",
                 )
-                logger.debug(
-                    f"Local scan took {scan_elapsed:.2f}s for {len(local_files)} files"
-                )
-                return local_files
         else:
-            # Scan without Rich progress (external display is active)
             scan_start = time.time()
-            local_files = scanner.scan_source(pair.source)
+            scan_result = scanner.scan_source_with_health(pair.source)
             scan_elapsed = time.time() - scan_start
-            logger.debug(
-                f"Local scan took {scan_elapsed:.2f}s for {len(local_files)} files"
-            )
-            return local_files
+
+        logger.debug(
+            "Local scan took %.2fs for %d files",
+            scan_elapsed,
+            len(scan_result.files),
+        )
+        return scan_result
 
     def _create_empty_stats(self) -> dict:
         """Create an empty statistics dictionary.
@@ -1863,64 +1102,25 @@ class SyncEngine:
     def _resolve_remote_folder_id(
         self, pair: SyncPair, manager: FileEntriesManagerProtocol
     ) -> Optional[int]:
-        """Resolve remote path to folder ID.
-
-        Args:
-            pair: Sync pair configuration
-            manager: File entries manager
-
-        Returns:
-            Folder ID if found, None otherwise
-        """
+        """Resolve a configured remote path, allowing scan failures to propagate."""
         resolve_start = time.time()
         remote_folder_id = None
 
         if pair.destination and pair.destination != "/":
-            try:
-                # Strip leading slash for folder lookup
-                folder_path = pair.destination.lstrip("/")
-                logger.debug("Resolving folder path: %s", folder_path)
+            folder_path = pair.destination.lstrip("/")
+            logger.debug("Resolving folder path: %s", folder_path)
+            if "/" in folder_path:
+                remote_folder_id = self.client.resolve_path_to_id(
+                    folder_path, storage_id=pair.storage_id
+                )
+            else:
+                folder_entry = manager.find_folder_by_name(folder_path, parent_id=0)
+                if folder_entry:
+                    remote_folder_id = folder_entry.id
 
-                # Check if this is a nested path (contains /)
-                if "/" in folder_path:
-                    # Use the API's resolve_path_to_id for nested paths
-                    try:
-                        remote_folder_id = self.client.resolve_path_to_id(
-                            folder_path, storage_id=pair.storage_id
-                        )
-                        logger.debug(
-                            "Found remote folder '%s' via path resolution with id=%s",
-                            folder_path,
-                            remote_folder_id,
-                        )
-                    except Exception as e:
-                        logger.debug(
-                            "Path resolution failed for '%s': %s", folder_path, e
-                        )
-                else:
-                    # Simple single folder name - search in root
-                    folder_entry = manager.find_folder_by_name(folder_path, parent_id=0)
-                    if folder_entry:
-                        remote_folder_id = folder_entry.id
-                        logger.debug(
-                            "Found remote folder '%s' with id=%s",
-                            folder_path,
-                            remote_folder_id,
-                        )
-                    else:
-                        logger.debug(
-                            "Remote folder '%s' not found - will be created or "
-                            "files will be uploaded to root",
-                            folder_path,
-                        )
-            except Exception as e:
-                # Remote folder doesn't exist yet
-                logger.debug("Folder resolution failed: %s", e)
-
-        resolve_elapsed = time.time() - resolve_start
         logger.debug(
             "Remote folder resolution took %.2fs (folder_id=%s)",
-            resolve_elapsed,
+            time.time() - resolve_start,
             remote_folder_id,
         )
         return remote_folder_id
@@ -1928,6 +1128,7 @@ class SyncEngine:
     def _process_remote_batches_streaming(
         self,
         pair: SyncPair,
+        scanner: DirectoryScanner,
         local_file_map: dict,
         seen_remote_paths: set[str],
         stats: dict,
@@ -1938,8 +1139,8 @@ class SyncEngine:
         max_workers: int,
         start_delay: float = 0.0,
         previous_synced_files: Optional[set[str]] = None,
-        previous_local_tree=None,
-        previous_remote_tree=None,
+        previous_local_tree: Optional[SourceTree] = None,
+        previous_remote_tree: Optional[DestinationTree] = None,
         synced_files: Optional[set[str]] = None,
         synced_local_file_map: Optional[dict[str, SourceFile]] = None,
         synced_remote_file_map: Optional[dict[str, DestinationFile]] = None,
@@ -1947,6 +1148,8 @@ class SyncEngine:
         force_download: bool = False,
         is_initial_sync: bool = False,
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
+        source_scan_complete: bool = True,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> None:
         """Process remote files in batches for streaming sync.
 
@@ -1970,10 +1173,6 @@ class SyncEngine:
             self.output.info("Processing remote files in batches...")
 
         manager = self.entries_manager_factory(self.client, pair.storage_id)
-        scanner = DirectoryScanner(
-            ignore_patterns=pair.ignore,
-            exclude_dot_files=pair.exclude_dot_files,
-        )
 
         remote_folder_id = self._resolve_remote_folder_id(pair, manager)
 
@@ -1986,6 +1185,7 @@ class SyncEngine:
         # Process batches
         batch_num = 0
         total_processed = 0
+        deferred_decisions: list[SyncDecision] = []
 
         try:
             # When syncing to a specific folder, don't use it as
@@ -2020,9 +1220,12 @@ class SyncEngine:
                     previous_local_tree=previous_local_tree,
                     previous_remote_tree=previous_remote_tree,
                     force_upload=force_upload,
+                    force_upload_paths=force_upload_paths,
                     force_download=force_download,
                     is_initial_sync=is_initial_sync,
                     initial_sync_preference=initial_sync_preference,
+                    source_scan_complete=source_scan_complete,
+                    deferred_decisions=deferred_decisions,
                 )
 
                 # Update stats
@@ -2030,6 +1233,10 @@ class SyncEngine:
                     stats[key] += batch_stats.get(key, 0)
                 stats["skips"] += batch_stats.get("skips", 0)
                 stats["conflicts"] += batch_stats.get("conflicts", 0)
+                stats["errors"] += batch_stats.get("errors", 0)
+                stats["cancelled"] = stats.get("cancelled", 0) + batch_stats.get(
+                    "cancelled", 0
+                )
 
                 # Track synced files
                 if synced_files is not None:
@@ -2048,6 +1255,19 @@ class SyncEngine:
                         f"{batch_stats.get('processed', 0)} file(s) "
                         f"(total: {total_processed})"
                     )
+
+            if deferred_decisions:
+                deferred_stats = self._execute_batch_decisions(
+                    deferred_decisions,
+                    pair,
+                    chunk_size,
+                    multipart_threshold,
+                    progress_callback,
+                    max_workers,
+                    start_delay,
+                )
+                for key in stats:
+                    stats[key] += deferred_stats.get(key, 0)
 
         except KeyboardInterrupt:
             if not self.output.quiet:
@@ -2068,12 +1288,15 @@ class SyncEngine:
         max_workers: int,
         start_delay: float = 0.0,
         previous_synced_files: Optional[set[str]] = None,
-        previous_local_tree=None,
-        previous_remote_tree=None,
+        previous_local_tree: Optional[SourceTree] = None,
+        previous_remote_tree: Optional[DestinationTree] = None,
         force_upload: bool = False,
         force_download: bool = False,
         is_initial_sync: bool = False,
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
+        source_scan_complete: bool = True,
+        deferred_decisions: Optional[list[SyncDecision]] = None,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> tuple[dict, set[str], dict[str, SourceFile], dict[str, DestinationFile]]:
         """Process a single batch of remote entries.
 
@@ -2120,6 +1343,7 @@ class SyncEngine:
             is_initial_sync,
             initial_sync_preference,
             comparison_mode=self.config.comparison_mode,
+            force_upload_paths=force_upload_paths,
         )
         batch_decisions = []
 
@@ -2133,6 +1357,21 @@ class SyncEngine:
             )
             batch_decisions.append(decision)
 
+        batch_decisions, blocked_decisions = self._filter_incomplete_scan_decisions(
+            batch_decisions,
+            source_scan_complete,
+            destination_scan_complete=False,
+            warn=False,
+        )
+        deferred_local_actions = [
+            decision
+            for decision in blocked_decisions
+            if decision.action in {SyncAction.DELETE_SOURCE, SyncAction.RENAME_SOURCE}
+        ]
+        if deferred_decisions is not None:
+            deferred_decisions.extend(deferred_local_actions)
+        skipped_blocked_actions = len(blocked_decisions) - len(deferred_local_actions)
+
         # Execute batch decisions
         batch_stats = self._execute_batch_decisions(
             batch_decisions=batch_decisions,
@@ -2143,6 +1382,7 @@ class SyncEngine:
             max_workers=max_workers,
             start_delay=start_delay,
         )
+        batch_stats["skips"] += skipped_blocked_actions
 
         batch_stats["processed"] = len(remote_files)
 
@@ -2275,6 +1515,9 @@ class SyncEngine:
             stats["downloads"] = batch_stats["downloads"]
             stats["deletes_local"] = batch_stats["deletes_local"]
             stats["deletes_remote"] = batch_stats["deletes_remote"]
+            stats["errors"] = batch_stats.get("errors", 0)
+            stats["cancelled"] = batch_stats.get("cancelled", 0)
+            stats["skips"] = batch_stats.get("skips", 0)
         else:
             # Sequential execution
             for decision in actionable_decisions:
@@ -2304,41 +1547,23 @@ class SyncEngine:
         multipart_threshold: int,
         progress_callback: Optional[Callable[[int, int], None]],
         stats: dict,
-    ) -> None:
-        """Execute a single decision and update stats.
-
-        Args:
-            decision: Sync decision to execute
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart upload
-            progress_callback: Optional callback for progress updates
-            stats: Statistics dictionary (modified in place)
-        """
+    ) -> OperationResult:
+        """Execute a decision and account from its typed outcome."""
         try:
-            self._execute_single_decision(
+            outcome = self._execute_single_decision(
                 decision,
                 pair,
                 chunk_size,
                 multipart_threshold,
                 progress_callback,
             )
-            # Only increment stats on success
-            if decision.action == SyncAction.UPLOAD:
-                stats["uploads"] += 1
-            elif decision.action == SyncAction.DOWNLOAD:
-                stats["downloads"] += 1
-            elif decision.action == SyncAction.DELETE_SOURCE:
-                stats["deletes_local"] += 1
-            elif decision.action == SyncAction.DELETE_DESTINATION:
-                stats["deletes_remote"] += 1
-            elif decision.action == SyncAction.RENAME_SOURCE:
-                stats["renames_local"] = stats.get("renames_local", 0) + 1
-            elif decision.action == SyncAction.RENAME_DESTINATION:
-                stats["renames_remote"] = stats.get("renames_remote", 0) + 1
-        except Exception as e:
+        except Exception as error:
+            outcome = OperationResult(decision, OperationStatus.FAILED, error)
             if not self.output.quiet:
-                self.output.error(f"Failed to sync {decision.relative_path}: {e}")
+                self.output.error(f"Failed to sync {decision.relative_path}: {error}")
+
+        SyncResult.record_into(stats, outcome)
+        return outcome
 
     def _process_local_only_files_streaming(
         self,
@@ -2358,6 +1583,7 @@ class SyncEngine:
         force_download: bool = False,
         is_initial_sync: bool = False,
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
+        force_upload_paths: Optional[set[str]] = None,
     ) -> None:
         """Process local-only files for streaming sync.
 
@@ -2397,6 +1623,7 @@ class SyncEngine:
             is_initial_sync,
             initial_sync_preference,
             comparison_mode=self.config.comparison_mode,
+            force_upload_paths=force_upload_paths,
         )
         local_decisions = []
 
@@ -2432,8 +1659,19 @@ class SyncEngine:
                 start_delay,
             )
             # Update stats with actual successes
-            stats["uploads"] += local_stats["uploads"]
-            stats["deletes_local"] += local_stats["deletes_local"]
+            for key in (
+                "uploads",
+                "downloads",
+                "deletes_local",
+                "deletes_remote",
+                "renames_local",
+                "renames_remote",
+                "skips",
+                "conflicts",
+                "errors",
+                "cancelled",
+            ):
+                stats[key] = stats.get(key, 0) + local_stats.get(key, 0)
 
             # Track synced files (only files that actually succeeded)
             if synced_files is not None:
@@ -2474,42 +1712,37 @@ class SyncEngine:
                             )
 
     def _scan_remote(self, pair: SyncPair) -> list[DestinationFile]:
-        """Scan remote directory for files.
+        """Scan remote files while preserving the existing list-facing helper."""
+        return self._scan_remote_with_health(pair).files
 
-        Args:
-            pair: Sync pair configuration
-
-        Returns:
-            List of remote files
-        """
+    def _scan_remote_with_health(self, pair: SyncPair) -> ScanResult[DestinationFile]:
+        """Scan remote files and report listing or folder-resolution failures."""
         manager = self.entries_manager_factory(self.client, pair.storage_id)
-        scanner = DirectoryScanner(
-            ignore_patterns=pair.ignore,
-            exclude_dot_files=pair.exclude_dot_files,
-        )
-
-        # Resolve remote path to folder ID
+        scanner = self._create_scanner(pair)
         remote_folder_id = None
-        if pair.destination and pair.destination != "/":
-            try:
-                # Strip leading slash for folder lookup (consistent with streaming mode)
-                folder_name = pair.destination.lstrip("/")
-                folder_entry = manager.find_folder_by_name(folder_name)
-                if folder_entry:
+        remote_path = Path(pair.destination or "/")
+
+        with self.spinner_factory.create_spinner("Scanning remote files..."):
+            if pair.destination and pair.destination != "/":
+                try:
+                    folder_entry = manager.find_folder_by_name(
+                        pair.destination.lstrip("/")
+                    )
+                except Exception as error:
+                    return ScanResult([], [ScanIssue(remote_path, error)])
+                if folder_entry is not None:
                     remote_folder_id = folder_entry.id
-            except Exception:
-                # Remote folder doesn't exist yet
-                return []
 
-        # Get all files recursively
-        entries_with_paths = manager.get_all_recursive(
-            folder_id=remote_folder_id,
-            path_prefix="",
-        )
+            try:
+                entries_with_paths = manager.get_all_recursive(
+                    folder_id=remote_folder_id,
+                    path_prefix="",
+                )
+                files = scanner.scan_destination(entries_with_paths)
+            except Exception as error:
+                return ScanResult([], [ScanIssue(remote_path, error)])
 
-        # Convert to RemoteFile objects
-        remote_files = scanner.scan_destination(entries_with_paths)
-        return remote_files
+        return ScanResult(files, [])
 
     def _categorize_decisions(self, decisions: list[SyncDecision]) -> dict:
         """Categorize decisions into statistics.
@@ -2550,6 +1783,42 @@ class SyncEngine:
                 stats["skips"] += 1
 
         return stats
+
+    def _filter_incomplete_scan_decisions(
+        self,
+        decisions: list[SyncDecision],
+        source_scan_complete: bool,
+        destination_scan_complete: bool,
+        *,
+        warn: bool = True,
+    ) -> tuple[list[SyncDecision], list[SyncDecision]]:
+        """Suppress deletes and renames based on an incomplete opposite-side scan."""
+        blocked_actions: set[SyncAction] = set()
+        if not source_scan_complete:
+            blocked_actions.update(
+                {SyncAction.DELETE_DESTINATION, SyncAction.RENAME_DESTINATION}
+            )
+        if not destination_scan_complete:
+            blocked_actions.update({SyncAction.DELETE_SOURCE, SyncAction.RENAME_SOURCE})
+
+        safe_decisions = [
+            decision for decision in decisions if decision.action not in blocked_actions
+        ]
+        suppressed = [
+            decision for decision in decisions if decision.action in blocked_actions
+        ]
+        if suppressed and warn:
+            logger.warning(
+                "Suppressed or delayed %d destructive operation(s) because a scan "
+                "was incomplete",
+                len(suppressed),
+            )
+            if not self.output.quiet:
+                self.output.warning(
+                    f"Blocked {len(suppressed)} destructive operation(s) because "
+                    "a source or destination scan was incomplete"
+                )
+        return safe_decisions, suppressed
 
     def _display_sync_plan(
         self,
@@ -2703,7 +1972,7 @@ class SyncEngine:
         progress_callback: Optional[Callable[[int, int], None]],
         max_workers: int = 1,
         start_delay: float = 0.0,
-    ) -> None:
+    ) -> SyncResult:
         """Execute sync decisions in optimal order.
 
         Execution order (based on filen-sync best practices):
@@ -2723,6 +1992,7 @@ class SyncEngine:
             max_workers: Number of parallel workers (default: 1 for sequential)
             start_delay: Delay in seconds between starting each parallel operation
         """
+        result = SyncResult.from_decisions(decisions)
         actionable = [
             d
             for d in decisions
@@ -2730,7 +2000,7 @@ class SyncEngine:
         ]
 
         if not actionable:
-            return
+            return result
 
         # Sort decisions by execution order priority
         # Order: renames (local then remote) -> deletes -> uploads -> downloads
@@ -2783,6 +2053,7 @@ class SyncEngine:
                 progress_callback,
                 max_workers,
                 start_delay,
+                sync_result=result,
             )
         else:
             self._execute_ordered_with_progress(
@@ -2798,7 +2069,10 @@ class SyncEngine:
                 progress_callback,
                 max_workers,
                 start_delay,
+                sync_result=result,
             )
+
+        return result
 
     def _execute_ordered_quiet(
         self,
@@ -2814,116 +2088,25 @@ class SyncEngine:
         progress_callback: Optional[Callable[[int, int], None]],
         max_workers: int,
         start_delay: float,
+        sync_result: Optional[SyncResult] = None,
     ) -> None:
-        """Execute decisions in order without progress display.
-
-        Args:
-            rename_local: Local rename decisions
-            rename_remote: Remote rename decisions
-            delete_local: Local delete decisions
-            delete_remote: Remote delete decisions
-            uploads: Upload decisions
-            downloads: Download decisions
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart uploads
-            progress_callback: Optional progress callback
-            max_workers: Number of parallel workers
-            start_delay: Delay between parallel operations
-        """
-        # 1. Execute local renames (sequential)
-        for decision in rename_local:
-            try:
-                self._execute_single_decision(
-                    decision, pair, chunk_size, multipart_threshold, None
-                )
-            except Exception as e:
-                if not self.output.quiet:
-                    self.output.error(f"Failed to sync {decision.relative_path}: {e}")
-
-        # 2. Execute remote renames (sequential)
-        for decision in rename_remote:
-            try:
-                self._execute_single_decision(
-                    decision, pair, chunk_size, multipart_threshold, None
-                )
-            except Exception as e:
-                if not self.output.quiet:
-                    self.output.error(f"Failed to sync {decision.relative_path}: {e}")
-
-        # 3. Execute local deletes (sequential)
-        for decision in delete_local:
-            try:
-                self._execute_single_decision(
-                    decision, pair, chunk_size, multipart_threshold, None
-                )
-            except Exception as e:
-                if not self.output.quiet:
-                    self.output.error(f"Failed to sync {decision.relative_path}: {e}")
-
-        # 4. Execute remote deletes (sequential)
-        for decision in delete_remote:
-            try:
-                self._execute_single_decision(
-                    decision, pair, chunk_size, multipart_threshold, None
-                )
-            except Exception as e:
-                if not self.output.quiet:
-                    self.output.error(f"Failed to sync {decision.relative_path}: {e}")
-
-        # 5. Execute uploads (can be parallel)
-        if max_workers > 1 and len(uploads) > 1:
-            self._execute_decisions_parallel(
-                uploads,
-                pair,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                max_workers,
-                start_delay,
-            )
-        else:
-            for decision in uploads:
-                try:
-                    self._execute_single_decision(
-                        decision,
-                        pair,
-                        chunk_size,
-                        multipart_threshold,
-                        progress_callback,
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
-
-        # 6. Execute downloads (can be parallel)
-        if max_workers > 1 and len(downloads) > 1:
-            self._execute_decisions_parallel(
-                downloads,
-                pair,
-                chunk_size,
-                multipart_threshold,
-                progress_callback,
-                max_workers,
-                start_delay,
-            )
-        else:
-            for decision in downloads:
-                try:
-                    self._execute_single_decision(
-                        decision,
-                        pair,
-                        chunk_size,
-                        multipart_threshold,
-                        progress_callback,
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
+        """Execute ordered decisions with progress notifications disabled."""
+        self._execute_ordered_with_sink(
+            rename_local,
+            rename_remote,
+            delete_local,
+            delete_remote,
+            uploads,
+            downloads,
+            pair,
+            chunk_size,
+            multipart_threshold,
+            progress_callback,
+            max_workers,
+            start_delay,
+            sync_result,
+            NullProgressSink(),
+        )
 
     def _execute_ordered_with_progress(
         self,
@@ -2939,144 +2122,90 @@ class SyncEngine:
         progress_callback: Optional[Callable[[int, int], None]],
         max_workers: int,
         start_delay: float,
+        sync_result: Optional[SyncResult] = None,
     ) -> None:
-        """Execute decisions in order with progress display.
-
-        Args:
-            rename_local: Local rename decisions
-            rename_remote: Remote rename decisions
-            delete_local: Local delete decisions
-            delete_remote: Remote delete decisions
-            uploads: Upload decisions
-            downloads: Download decisions
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart uploads
-            progress_callback: Optional progress callback
-            max_workers: Number of parallel workers
-            start_delay: Delay between parallel operations
-        """
-        total = (
-            len(rename_local)
-            + len(rename_remote)
-            + len(delete_local)
-            + len(delete_remote)
-            + len(uploads)
-            + len(downloads)
+        """Execute ordered decisions with progress notifications enabled."""
+        self._execute_ordered_with_sink(
+            rename_local,
+            rename_remote,
+            delete_local,
+            delete_remote,
+            uploads,
+            downloads,
+            pair,
+            chunk_size,
+            multipart_threshold,
+            progress_callback,
+            max_workers,
+            start_delay,
+            sync_result,
+            ProgressBarSink(self.progress_bar_factory),
         )
 
-        with self.progress_bar_factory.create_progress_bar() as progress:
-            task = progress.add_task("Syncing files...", total=total)
+    def _execute_ordered_with_sink(
+        self,
+        rename_local: list[SyncDecision],
+        rename_remote: list[SyncDecision],
+        delete_local: list[SyncDecision],
+        delete_remote: list[SyncDecision],
+        uploads: list[SyncDecision],
+        downloads: list[SyncDecision],
+        pair: SyncPair,
+        chunk_size: int,
+        multipart_threshold: int,
+        progress_callback: Optional[Callable[[int, int], None]],
+        max_workers: int,
+        start_delay: float,
+        sync_result: Optional[SyncResult],
+        progress_sink: ProgressSink,
+    ) -> None:
+        """Adapt engine operation methods to the shared ordered executor."""
+        groups = [
+            (rename_local, False),
+            (rename_remote, False),
+            (delete_local, False),
+            (delete_remote, False),
+            (uploads, max_workers > 1 and len(uploads) > 1),
+            (downloads, max_workers > 1 and len(downloads) > 1),
+        ]
 
-            # 1. Execute local renames (sequential)
-            for decision in rename_local:
-                try:
-                    self._execute_single_decision(
-                        decision, pair, chunk_size, multipart_threshold, None
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
-                progress.update(task, advance=1)
+        def execute_one(decision: SyncDecision) -> OperationResult:
+            callback = (
+                progress_callback
+                if decision.action in {SyncAction.UPLOAD, SyncAction.DOWNLOAD}
+                else None
+            )
+            return self._execute_single_decision(
+                decision,
+                pair,
+                chunk_size,
+                multipart_threshold,
+                callback,
+                sync_result,
+            )
 
-            # 2. Execute remote renames (sequential)
-            for decision in rename_remote:
-                try:
-                    self._execute_single_decision(
-                        decision, pair, chunk_size, multipart_threshold, None
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
-                progress.update(task, advance=1)
+        def execute_parallel(
+            decisions: list[SyncDecision], observer: ProgressSink
+        ) -> None:
+            self._execute_decisions_parallel(
+                decisions,
+                pair,
+                chunk_size,
+                multipart_threshold,
+                progress_callback,
+                max_workers,
+                start_delay,
+                sync_result=sync_result,
+                progress_sink=observer,
+            )
 
-            # 3. Execute local deletes (sequential)
-            for decision in delete_local:
-                try:
-                    self._execute_single_decision(
-                        decision, pair, chunk_size, multipart_threshold, None
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
-                progress.update(task, advance=1)
+        def report_error(decision: SyncDecision, error: Exception) -> None:
+            if not self.output.quiet:
+                self.output.error(f"Failed to sync {decision.relative_path}: {error}")
 
-            # 4. Execute remote deletes (sequential)
-            for decision in delete_remote:
-                try:
-                    self._execute_single_decision(
-                        decision, pair, chunk_size, multipart_threshold, None
-                    )
-                except Exception as e:
-                    if not self.output.quiet:
-                        self.output.error(
-                            f"Failed to sync {decision.relative_path}: {e}"
-                        )
-                progress.update(task, advance=1)
-
-            # 5. Execute uploads (can be parallel)
-            if max_workers > 1 and len(uploads) > 1:
-                self._execute_decisions_parallel(
-                    uploads,
-                    pair,
-                    chunk_size,
-                    multipart_threshold,
-                    progress_callback,
-                    max_workers,
-                    start_delay,
-                )
-                progress.update(task, advance=len(uploads))
-            else:
-                for decision in uploads:
-                    try:
-                        self._execute_single_decision(
-                            decision,
-                            pair,
-                            chunk_size,
-                            multipart_threshold,
-                            progress_callback,
-                        )
-                    except Exception as e:
-                        if not self.output.quiet:
-                            self.output.error(
-                                f"Failed to sync {decision.relative_path}: {e}"
-                            )
-                    progress.update(task, advance=1)
-
-            # 6. Execute downloads (can be parallel)
-            if max_workers > 1 and len(downloads) > 1:
-                self._execute_decisions_parallel(
-                    downloads,
-                    pair,
-                    chunk_size,
-                    multipart_threshold,
-                    progress_callback,
-                    max_workers,
-                    start_delay,
-                )
-                progress.update(task, advance=len(downloads))
-            else:
-                for decision in downloads:
-                    try:
-                        self._execute_single_decision(
-                            decision,
-                            pair,
-                            chunk_size,
-                            multipart_threshold,
-                            progress_callback,
-                        )
-                    except Exception as e:
-                        if not self.output.quiet:
-                            self.output.error(
-                                f"Failed to sync {decision.relative_path}: {e}"
-                            )
-                    progress.update(task, advance=1)
+        SyncExecutor(progress_sink).execute_ordered(
+            groups, execute_one, execute_parallel, report_error
+        )
 
     def _execute_upload(
         self,
@@ -3085,18 +2214,18 @@ class SyncEngine:
         chunk_size: int,
         multipart_threshold: int,
         progress_callback: Optional[Callable[[int, int], None]],
-    ) -> None:
+    ) -> bool:
         """Execute an upload operation with race condition handling."""
         local_file = decision.source_file
         if not local_file:
-            return
+            return False
 
         # Check if local file still exists (race condition handling)
         if not local_file.path.exists():
             logger.debug(
                 f"Local file {decision.relative_path} no longer exists, skipping upload"
             )
-            return
+            return False
 
         logger.debug(f"Uploading {decision.relative_path}...")
         action_start = time.time()
@@ -3117,17 +2246,18 @@ class SyncEngine:
         )
         action_elapsed = time.time() - action_start
         logger.debug(f"Upload of {decision.relative_path} took {action_elapsed:.2f}s")
+        return True
 
     def _execute_download(
         self,
         decision: SyncDecision,
         pair: SyncPair,
         progress_callback: Optional[Callable[[int, int], None]],
-    ) -> None:
+    ) -> bool:
         """Execute a download operation with retry logic."""
         remote_file = decision.destination_file
         if not remote_file:
-            return
+            return False
 
         logger.debug(f"Downloading {decision.relative_path}...")
         action_start = time.time()
@@ -3143,7 +2273,7 @@ class SyncEngine:
                 logger.debug(
                     f"Sync cancelled during download of {decision.relative_path}"
                 )
-                return
+                return False
 
             try:
                 self.operations.download_file(
@@ -3152,23 +2282,28 @@ class SyncEngine:
                     progress_callback=progress_callback,
                 )
                 break  # Success, exit retry loop
-            except Exception as e:
-                error_str = str(e)
-                is_retryable = any(
-                    code in error_str for code in ["429", "500", "502", "503", "504"]
-                )
-                if is_retryable and attempt < max_retries - 1:
+            except StorageTransientError as error:
+                if attempt < max_retries - 1:
+                    retry_after = (
+                        error.retry_after
+                        if isinstance(error, StorageRateLimitError)
+                        else None
+                    )
+                    delay = retry_after if retry_after is not None else retry_delay
                     logger.debug(
-                        f"Download failed (attempt {attempt + 1}/{max_retries}), "
-                        f"retrying in {retry_delay:.1f}s: {e}"
+                        "Download failed (attempt %d/%d), retrying in %.1fs: %s",
+                        attempt + 1,
+                        max_retries,
+                        delay,
+                        error,
                     )
                     if not self.output.quiet:
                         self.output.warning(
                             f"Retrying {decision.relative_path} "
                             f"({attempt + 1}/{max_retries})..."
                         )
-                    time.sleep(retry_delay)
-                    retry_delay *= 2.0  # Exponential backoff
+                    time.sleep(delay)
+                    retry_delay *= 2.0
                 else:
                     raise
 
@@ -3176,19 +2311,20 @@ class SyncEngine:
         logger.debug(
             "Download of %s took %.2fs", decision.relative_path, action_elapsed
         )
+        return True
 
-    def _execute_delete_local(self, decision: SyncDecision, pair: SyncPair) -> None:
+    def _execute_delete_local(self, decision: SyncDecision, pair: SyncPair) -> bool:
         """Execute a local delete operation with race condition handling."""
         local_file = decision.source_file
         if not local_file:
-            return
+            return False
 
         # Race condition handling: check if file still exists
         if not local_file.path.exists():
             logger.debug(
                 f"Local file {decision.relative_path} already deleted, skipping"
             )
-            return
+            return False
 
         try:
             self.operations.delete_local(
@@ -3196,40 +2332,39 @@ class SyncEngine:
                 use_trash=pair.use_source_trash,
                 sync_root=pair.source,
             )
+            return True
         except FileNotFoundError:
             logger.debug(
                 f"Local file {decision.relative_path} was deleted during "
                 "operation, continuing"
             )
+            return False
 
-    def _execute_delete_remote(self, decision: SyncDecision) -> None:
+    def _execute_delete_remote(self, decision: SyncDecision) -> bool:
         """Execute a remote delete operation with race condition handling."""
         remote_file = decision.destination_file
         if not remote_file:
-            return
+            return False
 
         try:
             self.operations.delete_remote(destination_file=remote_file, permanent=False)
-        except Exception as e:
-            # Race condition handling: ignore if file doesn't exist
-            error_str = str(e).lower()
-            if "not found" in error_str or "404" in str(e):
-                logger.debug(f"Remote file {decision.relative_path} already deleted")
-            else:
-                raise
+            return True
+        except StorageNotFoundError:
+            logger.debug(f"Remote file {decision.relative_path} already deleted")
+            return False
 
-    def _execute_rename_local(self, decision: SyncDecision, pair: SyncPair) -> None:
+    def _execute_rename_local(self, decision: SyncDecision, pair: SyncPair) -> bool:
         """Execute a local rename operation with race condition handling."""
         local_file = decision.source_file
         if not local_file or not decision.new_path:
-            return
+            return False
 
         # Race condition handling: check if source still exists
         if not local_file.path.exists():
             logger.debug(
                 f"Local file {decision.old_path} no longer exists, skipping rename"
             )
-            return
+            return False
 
         logger.debug(f"Renaming local {decision.old_path} -> {decision.new_path}")
         action_start = time.time()
@@ -3242,35 +2377,44 @@ class SyncEngine:
             )
             action_elapsed = time.time() - action_start
             logger.debug(f"Local rename took {action_elapsed:.2f}s")
+            return True
         except FileNotFoundError:
             logger.debug(f"Local file {decision.old_path} was deleted during rename")
+            return False
 
-    def _execute_rename_remote(self, decision: SyncDecision) -> None:
-        """Execute a remote rename operation with race condition handling."""
+    def _execute_rename_remote(self, decision: SyncDecision, pair: SyncPair) -> bool:
+        """Execute a remote rename or move with race condition handling."""
         remote_file = decision.destination_file
         if not remote_file or not decision.new_path:
-            return
+            return False
 
         logger.debug(f"Renaming remote {decision.old_path} -> {decision.new_path}")
         action_start = time.time()
 
         try:
-            # Extract just the filename from the new path
             new_name = decision.new_path.rsplit("/", 1)[-1]
+            old_parent_path = (decision.old_path or "").rpartition("/")[0]
+            new_parent_path = decision.new_path.rpartition("/")[0]
+            new_parent_id = None
+            if new_parent_path and new_parent_path != old_parent_path:
+                folder_path = new_parent_path
+                if pair.parent_id is None and pair.destination:
+                    folder_path = f"{pair.destination}/{folder_path}"
+                new_parent_id = self._resolve_or_create_remote_folder(
+                    folder_path, pair, {}
+                )
+
             self.operations.rename_remote(
                 destination_file=remote_file,
                 new_name=new_name,
-                new_parent_id=None,  # Same folder for now
+                new_parent_id=new_parent_id,
             )
             action_elapsed = time.time() - action_start
             logger.debug(f"Remote rename took {action_elapsed:.2f}s")
-        except Exception as e:
-            # Race condition handling: ignore if file doesn't exist
-            error_str = str(e).lower()
-            if "not found" in error_str or "404" in str(e):
-                logger.debug(f"Remote file {decision.old_path} no longer exists")
-            else:
-                raise
+            return True
+        except StorageNotFoundError:
+            logger.debug(f"Remote file {decision.old_path} no longer exists")
+            return False
 
     def _execute_single_decision(
         self,
@@ -3279,127 +2423,116 @@ class SyncEngine:
         chunk_size: int,
         multipart_threshold: int,
         progress_callback: Optional[Callable[[int, int], None]],
-    ) -> None:
-        """Execute a single sync decision.
-
-        Dispatches to appropriate handler method based on action type.
-        Includes pause checkpoint before execution.
-
-        Args:
-            decision: Sync decision to execute
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart uploads
-            progress_callback: Optional progress callback
-
-        Raises:
-            Exception: If the operation fails and file still exists
-        """
-        # Check for pause/cancel before each operation
+        sync_result: Optional[SyncResult] = None,
+    ) -> OperationResult:
+        """Execute a decision and return its explicit outcome."""
         if not self.pause_controller.wait_if_paused():
-            logger.debug(f"Sync cancelled, skipping {decision.relative_path}")
-            return
+            outcome = OperationResult(decision, OperationStatus.CANCELLED)
+            if sync_result is not None:
+                sync_result.record(outcome)
+            return outcome
 
         try:
             if decision.action == SyncAction.UPLOAD:
-                self._execute_upload(
+                completed = self._execute_upload(
                     decision, pair, chunk_size, multipart_threshold, progress_callback
                 )
             elif decision.action == SyncAction.DOWNLOAD:
-                self._execute_download(decision, pair, progress_callback)
+                completed = self._execute_download(decision, pair, progress_callback)
             elif decision.action == SyncAction.DELETE_SOURCE:
-                self._execute_delete_local(decision, pair)
+                completed = self._execute_delete_local(decision, pair)
             elif decision.action == SyncAction.DELETE_DESTINATION:
-                self._execute_delete_remote(decision)
+                completed = self._execute_delete_remote(decision)
             elif decision.action == SyncAction.RENAME_SOURCE:
-                self._execute_rename_local(decision, pair)
+                completed = self._execute_rename_local(decision, pair)
             elif decision.action == SyncAction.RENAME_DESTINATION:
-                self._execute_rename_remote(decision)
-
-        except Exception:
-            # Re-raise for caller to handle error logging and tracking
-            # Callers are responsible for logging errors to avoid duplication
+                completed = self._execute_rename_remote(decision, pair)
+            else:
+                completed = False
+        except Exception as error:
+            outcome = OperationResult(decision, OperationStatus.FAILED, error)
+            if sync_result is not None:
+                sync_result.record(outcome)
             raise
+
+        if self.cancelled:
+            status = OperationStatus.CANCELLED
+        elif completed is False:
+            status = OperationStatus.SKIPPED
+        else:
+            status = OperationStatus.SUCCESS
+        outcome = OperationResult(decision, status)
+        if sync_result is not None:
+            sync_result.record(outcome)
+        return outcome
+
+    def _resolve_or_create_remote_folder(
+        self,
+        folder_path: str,
+        pair: SyncPair,
+        folder_ids: dict[str, int],
+    ) -> Optional[int]:
+        """Resolve or create a remote folder path using each component's parent ID."""
+        components = [
+            component for component in folder_path.strip("/").split("/") if component
+        ]
+        if not components:
+            return pair.parent_id
+
+        manager = self.entries_manager_factory(self.client, pair.storage_id)
+        parent_id = pair.parent_id
+        current_path = ""
+        for component in components:
+            current_path = f"{current_path}/{component}".strip("/")
+            if current_path in folder_ids:
+                parent_id = folder_ids[current_path]
+                continue
+
+            folder_entry = manager.find_folder_by_name(
+                component, parent_id=parent_id or 0
+            )
+            if folder_entry is not None:
+                folder_id = folder_entry.id
+            else:
+                result = self.client.create_folder(
+                    name=component,
+                    parent_id=parent_id or None,
+                    storage_id=pair.storage_id,
+                )
+                if result.get("status") != "success" or result.get("id") is None:
+                    raise RuntimeError(
+                        f"Could not resolve or create remote folder {current_path}"
+                    )
+                folder_id = result["id"]
+
+            folder_ids[current_path] = folder_id
+            parent_id = folder_id
+
+        return parent_id
 
     def _ensure_remote_folders_exist(
         self,
         decisions: list[SyncDecision],
         pair: SyncPair,
     ) -> None:
-        """Pre-create remote folders before parallel uploads.
-
-        This prevents race conditions when multiple parallel uploads try to
-        create the same parent folder simultaneously, which can result in
-        only one file being properly associated with the folder.
-
-        Args:
-            decisions: List of sync decisions (only UPLOAD actions are considered)
-            pair: Sync pair configuration
-        """
-        # Collect unique parent folder paths from upload decisions
-        upload_decisions = [d for d in decisions if d.action == SyncAction.UPLOAD]
-        if not upload_decisions:
-            return
-
-        # Build set of unique folder paths that need to exist
+        """Pre-create remote parent folders before parallel uploads."""
         folders_to_create: set[str] = set()
-        for decision in upload_decisions:
-            # Construct full remote path
-            if pair.destination:
-                full_path = f"{pair.destination}/{decision.relative_path}"
-            else:
-                full_path = decision.relative_path
-
-            # Get parent folder path (everything except the filename)
-            parent_path = "/".join(full_path.split("/")[:-1])
+        for decision in decisions:
+            if decision.action != SyncAction.UPLOAD:
+                continue
+            full_path = decision.relative_path
+            if pair.parent_id is None and pair.destination:
+                full_path = f"{pair.destination}/{full_path}"
+            parent_path = full_path.rpartition("/")[0]
             if parent_path:
                 folders_to_create.add(parent_path)
 
-        if not folders_to_create:
-            return
-
-        logger.debug(
-            f"Pre-creating {len(folders_to_create)} remote folder(s) "
-            f"before parallel uploads"
-        )
-
-        # Sort folders by depth to create parents before children
-        sorted_folders = sorted(folders_to_create, key=lambda p: p.count("/"))
-
-        for folder_path in sorted_folders:
-            # Get the folder name (last component)
-            folder_name = folder_path.split("/")[-1]
-            # Get parent path
-            parent_path = "/".join(folder_path.split("/")[:-1])
-
+        folder_ids: dict[str, int] = {}
+        for folder_path in sorted(folders_to_create, key=lambda path: path.count("/")):
             try:
-                # Find parent folder ID if parent exists
-                parent_id = None
-                if parent_path:
-                    manager = self.entries_manager_factory(self.client, pair.storage_id)
-                    parent_entry = manager.find_folder_by_name(
-                        parent_path.lstrip("/").split("/")[-1]
-                    )
-                    if parent_entry:
-                        parent_id = parent_entry.id
-
-                # Create the folder
-                result = self.client.create_folder(
-                    name=folder_name,
-                    parent_id=parent_id,
-                    storage_id=pair.storage_id,
-                )
-                if result.get("status") == "success":
-                    logger.debug(f"Created folder: {folder_path}")
-                else:
-                    logger.debug(
-                        f"Folder creation returned: {result.get('status')} "
-                        f"for {folder_path}"
-                    )
-            except Exception as e:
-                # Folder might already exist or other error
-                # Continue anyway - upload will handle any issues
-                logger.debug(f"Could not pre-create folder {folder_path}: {e}")
+                self._resolve_or_create_remote_folder(folder_path, pair, folder_ids)
+            except Exception as error:
+                logger.debug("Could not pre-create folder %s: %s", folder_path, error)
 
     def _execute_decisions_parallel(
         self,
@@ -3410,6 +2543,8 @@ class SyncEngine:
         progress_callback: Optional[Callable[[int, int], None]],
         max_workers: int,
         start_delay: float = 0.0,
+        sync_result: Optional[SyncResult] = None,
+        progress_sink: Optional[ProgressSink] = None,
     ) -> dict:
         """Execute sync decisions in parallel using ThreadPoolExecutor.
 
@@ -3440,53 +2575,45 @@ class SyncEngine:
             )
 
         # Track stats for successful operations
-        stats = {
-            "uploads": 0,
-            "downloads": 0,
-            "deletes_local": 0,
-            "deletes_remote": 0,
-            "renames_local": 0,
-            "renames_remote": 0,
-            "successful_paths": set(),  # Track which files succeeded
-        }
+        stats = self._create_empty_stats()
+        stats["successful_paths"] = set()
 
         def execute_with_semaphore(
             decision: SyncDecision,
             worker_delay: float,
-        ) -> tuple[str, float, bool, SyncAction]:
+        ) -> tuple[str, float, OperationResult]:
             """Execute a single decision with semaphore control."""
-            # Check for cancellation before starting
             if self.pause_controller.removed:
-                return decision.relative_path, 0.0, False, decision.action
+                outcome = OperationResult(decision, OperationStatus.CANCELLED)
+                if sync_result is not None:
+                    sync_result.record(outcome)
+                return decision.relative_path, 0.0, outcome
 
-            # Apply staggered start delay
             if worker_delay > 0:
                 time.sleep(worker_delay)
 
-            # Determine if this is a transfer operation
             is_transfer = decision.action in [SyncAction.UPLOAD, SyncAction.DOWNLOAD]
             semaphore = self.concurrency_limits.get_semaphore_for_operation(is_transfer)
 
-            # Acquire semaphore before execution
             with semaphore:
                 start = time.time()
-                success = True
                 try:
-                    self._execute_single_decision(
+                    outcome = self._execute_single_decision(
                         decision,
                         pair,
                         chunk_size,
                         multipart_threshold,
                         progress_callback,
+                        sync_result,
                     )
-                except Exception as e:
+                except Exception as error:
                     if not self.output.quiet:
                         self.output.error(
-                            f"Error syncing {decision.relative_path}: {e}"
+                            f"Error syncing {decision.relative_path}: {error}"
                         )
-                    success = False
+                    outcome = OperationResult(decision, OperationStatus.FAILED, error)
                 elapsed = time.time() - start
-                return decision.relative_path, elapsed, success, decision.action
+                return decision.relative_path, elapsed, outcome
 
         # Execute in parallel with staggered start delays and semaphore control
         executor = ThreadPoolExecutor(max_workers=max_workers)
@@ -3513,34 +2640,36 @@ class SyncEngine:
 
                 for future in done:
                     try:
-                        path, elapsed, success, action = future.result(timeout=0)
-                        if success:
-                            # Track successful file paths
+                        path, elapsed, outcome = future.result(timeout=0)
+                        decision = futures[future]
+                        if progress_sink:
+                            if outcome.status == OperationStatus.FAILED:
+                                progress_sink.item_failed(decision, outcome.error)
+                            else:
+                                progress_sink.item_finished(decision, outcome)
+                        if outcome.status == OperationStatus.SUCCESS:
                             stats["successful_paths"].add(path)
-
-                            # Update stats for successful operations
-                            if action == SyncAction.UPLOAD:
-                                stats["uploads"] += 1
-                            elif action == SyncAction.DOWNLOAD:
-                                stats["downloads"] += 1
-                            elif action == SyncAction.DELETE_SOURCE:
-                                stats["deletes_local"] += 1
-                            elif action == SyncAction.DELETE_DESTINATION:
-                                stats["deletes_remote"] += 1
-                            elif action == SyncAction.RENAME_SOURCE:
-                                stats["renames_local"] += 1
-                            elif action == SyncAction.RENAME_DESTINATION:
-                                stats["renames_remote"] += 1
-
                             logger.debug(f"Completed {path} in {elapsed:.2f}s")
                         else:
-                            logger.debug(f"Failed {path} in {elapsed:.2f}s")
-                    except Exception as e:
+                            logger.debug(
+                                f"{outcome.status.value.capitalize()} {path} "
+                                f"in {elapsed:.2f}s"
+                            )
+                        SyncResult.record_into(stats, outcome)
+                    except Exception as error:
+                        decision = futures[future]
+                        if progress_sink:
+                            progress_sink.item_failed(decision, error)
+                        outcome = OperationResult(
+                            decision, OperationStatus.FAILED, error
+                        )
+                        if sync_result is not None:
+                            sync_result.record(outcome)
+                        SyncResult.record_into(stats, outcome)
                         if not self.output.quiet:
                             self.output.error(
-                                f"Unexpected error in parallel execution: {e}"
+                                f"Unexpected error in parallel execution: {error}"
                             )
-
         except KeyboardInterrupt:
             logger.debug("KeyboardInterrupt received, cancelling parallel execution")
             self.pause_controller.cancel()
@@ -3588,27 +2717,23 @@ class SyncEngine:
         max_workers: int = 1,
         start_delay: float = 0.0,
     ) -> dict:
-        """Execute upload decisions with parallel or sequential processing.
+        """Execute upload decisions and count only successful outcomes."""
+        stats = {"uploads": 0, "errors": 0, "skips": 0, "cancelled": 0}
 
-        Args:
-            decisions: List of upload decisions to execute
-            pair: Sync pair configuration
-            chunk_size: Chunk size for multipart uploads
-            multipart_threshold: Threshold for multipart uploads
-            progress_callback: Optional progress callback
-            max_workers: Number of parallel workers (1 = sequential)
-            start_delay: Delay between starting parallel workers
-
-        Returns:
-            Dictionary with 'uploads' and 'errors' counts
-        """
-        stats = {"uploads": 0, "errors": 0}
+        def execute(decision: SyncDecision) -> OperationResult:
+            try:
+                return self._execute_single_decision(
+                    decision,
+                    pair,
+                    chunk_size,
+                    multipart_threshold,
+                    progress_callback,
+                )
+            except Exception as error:
+                return OperationResult(decision, OperationStatus.FAILED, error)
 
         if max_workers > 1 and len(decisions) > 1:
-            # Pre-create remote folders before parallel uploads to avoid race conditions
             self._ensure_remote_folders_exist(decisions, pair)
-
-            # Parallel execution
             upload_stats = self._execute_decisions_parallel(
                 decisions,
                 pair,
@@ -3618,42 +2743,23 @@ class SyncEngine:
                 max_workers=max_workers,
                 start_delay=start_delay,
             )
-            stats["uploads"] = upload_stats["uploads"]
-            stats["errors"] = len(decisions) - upload_stats["uploads"]
-        elif not self.output.quiet:
-            # Sequential with progress bar
+            for key in stats:
+                stats[key] = upload_stats.get(key, 0)
+        elif self.output.quiet:
+            for decision in decisions:
+                SyncResult.record_into(stats, execute(decision))
+        else:
             with self.progress_bar_factory.create_progress_bar() as progress:
                 task = progress.add_task("Uploading files...", total=len(decisions))
                 for decision in decisions:
-                    try:
-                        self._execute_single_decision(
-                            decision,
-                            pair,
-                            chunk_size,
-                            multipart_threshold,
-                            progress_callback,
-                        )
-                        stats["uploads"] += 1
-                    except Exception as e:
-                        stats["errors"] += 1
+                    outcome = execute(decision)
+                    SyncResult.record_into(stats, outcome)
+                    if outcome.status == OperationStatus.FAILED:
                         self.output.error(
-                            f"Failed to upload {decision.relative_path}: {e}"
+                            f"Failed to upload {decision.relative_path}: "
+                            f"{outcome.error}"
                         )
                     progress.update(task, advance=1)
-        else:
-            # Sequential without progress bar (quiet mode)
-            for decision in decisions:
-                try:
-                    self._execute_single_decision(
-                        decision,
-                        pair,
-                        chunk_size,
-                        multipart_threshold,
-                        progress_callback,
-                    )
-                    stats["uploads"] += 1
-                except Exception:
-                    stats["errors"] += 1
 
         return stats
 
@@ -3665,28 +2771,16 @@ class SyncEngine:
         max_workers: int = 1,
         sync_progress_tracker: Optional[SyncProgressTracker] = None,
     ) -> dict:
-        """Execute download decisions with parallel or sequential processing.
-
-        Args:
-            decisions: List of download decisions to execute
-            pair: Sync pair configuration
-            progress_callback: Optional progress callback
-            max_workers: Number of parallel workers (1 = sequential)
-            sync_progress_tracker: Optional progress tracker for
-            detailed progress events
-
-        Returns:
-            Dictionary with 'downloads' and 'errors' counts
-        """
-        stats = {"downloads": 0, "errors": 0}
-        # Use default constants for chunk sizes
+        """Execute downloads and count only successful outcomes."""
+        stats = {"downloads": 0, "errors": 0, "skips": 0, "cancelled": 0}
         chunk_size = DEFAULT_CHUNK_SIZE
         multipart_threshold = DEFAULT_MULTIPART_THRESHOLD
 
-        # Emit batch start event if tracker is provided
         if sync_progress_tracker:
             batch_total_bytes = sum(
-                d.destination_file.size for d in decisions if d.destination_file
+                decision.destination_file.size
+                for decision in decisions
+                if decision.destination_file
             )
             sync_progress_tracker.on_download_batch_start(
                 directory=str(pair.source),
@@ -3694,8 +2788,22 @@ class SyncEngine:
                 total_bytes=batch_total_bytes,
             )
 
+        def execute(
+            decision: SyncDecision,
+            callback: Optional[Callable[[int, int], None]],
+        ) -> OperationResult:
+            try:
+                return self._execute_single_decision(
+                    decision,
+                    pair,
+                    chunk_size,
+                    multipart_threshold,
+                    callback,
+                )
+            except Exception as error:
+                return OperationResult(decision, OperationStatus.FAILED, error)
+
         if max_workers > 1 and len(decisions) > 1:
-            # Parallel execution
             download_stats = self._execute_decisions_parallel(
                 decisions,
                 pair,
@@ -3705,82 +2813,51 @@ class SyncEngine:
                 max_workers=max_workers,
                 start_delay=0.0,
             )
-            stats["downloads"] = download_stats["downloads"]
-            stats["errors"] = len(decisions) - download_stats["downloads"]
+            for key in stats:
+                stats[key] = download_stats.get(key, 0)
         elif sync_progress_tracker:
-            # Sequential with progress tracker
             for decision in decisions:
+                file_path = decision.relative_path
                 if decision.destination_file:
-                    file_path = decision.relative_path
-                    file_size = decision.destination_file.size
-
-                    # Notify file start
-                    sync_progress_tracker.on_download_file_start(file_path, file_size)
-
-                    # Create per-file callback
-                    file_callback = (
-                        sync_progress_tracker.create_download_progress_callback(
-                            file_path
-                        )
+                    sync_progress_tracker.on_download_file_start(
+                        file_path, decision.destination_file.size
                     )
-
-                    try:
-                        self._execute_single_decision(
-                            decision,
-                            pair,
-                            chunk_size,
-                            multipart_threshold,
-                            file_callback,
+                    callback = sync_progress_tracker.create_download_progress_callback(
+                        file_path
+                    )
+                else:
+                    callback = None
+                outcome = execute(decision, callback)
+                SyncResult.record_into(stats, outcome)
+                if outcome.status == OperationStatus.SUCCESS:
+                    sync_progress_tracker.on_download_file_complete(file_path)
+                elif outcome.status == OperationStatus.FAILED:
+                    sync_progress_tracker.on_download_file_error(
+                        file_path, str(outcome.error)
+                    )
+                    if not self.output.quiet:
+                        self.output.error(
+                            f"Failed to download {file_path}: {outcome.error}"
                         )
-                        stats["downloads"] += 1
-                        sync_progress_tracker.on_download_file_complete(file_path)
-                    except Exception as e:
-                        stats["errors"] += 1
-                        sync_progress_tracker.on_download_file_error(file_path, str(e))
-                        if not self.output.quiet:
-                            self.output.error(
-                                f"Failed to download {decision.relative_path}: {e}"
-                            )
-        elif not self.output.quiet:
-            # Sequential with progress bar
+        elif self.output.quiet:
+            for decision in decisions:
+                SyncResult.record_into(stats, execute(decision, progress_callback))
+        else:
             with self.progress_bar_factory.create_progress_bar() as progress:
                 task = progress.add_task("Downloading files...", total=len(decisions))
                 for decision in decisions:
-                    try:
-                        self._execute_single_decision(
-                            decision,
-                            pair,
-                            chunk_size,
-                            multipart_threshold,
-                            progress_callback,
-                        )
-                        stats["downloads"] += 1
-                    except Exception as e:
-                        stats["errors"] += 1
+                    outcome = execute(decision, progress_callback)
+                    SyncResult.record_into(stats, outcome)
+                    if outcome.status == OperationStatus.FAILED:
                         self.output.error(
-                            f"Failed to download {decision.relative_path}: {e}"
+                            f"Failed to download {decision.relative_path}: "
+                            f"{outcome.error}"
                         )
                     progress.update(task, advance=1)
-        else:
-            # Sequential without progress bar (quiet mode)
-            for decision in decisions:
-                try:
-                    self._execute_single_decision(
-                        decision,
-                        pair,
-                        chunk_size,
-                        multipart_threshold,
-                        progress_callback,
-                    )
-                    stats["downloads"] += 1
-                except Exception:
-                    stats["errors"] += 1
 
-        # Emit batch complete event if tracker is provided
         if sync_progress_tracker:
             sync_progress_tracker.on_download_batch_complete(
-                directory=str(pair.source),
-                num_downloaded=stats["downloads"],
+                directory=str(pair.source), num_downloaded=stats["downloads"]
             )
 
         return stats
@@ -3869,15 +2946,12 @@ class SyncEngine:
             - skips: Number of files skipped
             - errors: Number of failed downloads
 
-        Examples:
-            >>> engine = SyncEngine(client, entries_manager_factory)
-            >>> entry = client.get_folder_entry(folder_id)
-            >>> stats = engine.download_folder(
-            ...     entry,
-            ...     Path("/local/dest"),
-            ...     overwrite=True
-            ... )
-            >>> print(f"Downloaded {stats['downloads']} files")
+        Examples (illustrative; remote_entry is supplied by the adapter):
+            stats = engine.download_folder(
+                remote_entry,
+                Path("/local/dest"),
+                overwrite=True,
+            )
         """
         # Validate local path
         if local_path.exists() and local_path.is_file():
@@ -3905,7 +2979,7 @@ class SyncEngine:
 
         # Get all remote files recursively from the folder
         manager = self.entries_manager_factory(self.client, storage_id)
-        scanner = DirectoryScanner()
+        scanner = self._create_scanner()
 
         # Scan remote folder
         if sync_progress_tracker:
@@ -3940,10 +3014,8 @@ class SyncEngine:
         remote_file_map = {f.relative_path: f for f in remote_files}
 
         # Scan local files if needed for comparison
-        local_file_map: dict[str, SourceFile] = {}
-        if sync_mode.requires_source_scan:
-            local_files = scanner.scan_source(local_path)
-            local_file_map = {f.relative_path: f for f in local_files}
+        local_files = scanner.scan_source(local_path)
+        local_file_map = {f.relative_path: f for f in local_files}
 
         # Compare and create decisions
         comparator = FileComparator(
@@ -4040,14 +3112,12 @@ class SyncEngine:
             - skips: Number of files skipped
             - errors: Number of failed uploads
 
-        Examples:
-            >>> engine = SyncEngine(client, entries_manager_factory)
-            >>> stats = engine.upload_folder(
-            ...     Path("/local/folder"),
-            ...     "remote_folder",
-            ...     max_workers=4
-            ... )
-            >>> print(f"Uploaded {stats['uploads']} files")
+        Examples (illustrative; configure the engine with a storage adapter):
+            stats = engine.upload_folder(
+                Path("/local/folder"),
+                "archive",
+                max_workers=4,
+            )
         """
         # Validate local path
         if not local_path.exists():
@@ -4066,7 +3136,7 @@ class SyncEngine:
             self.output.print("")
 
         # Scan local files
-        scanner = DirectoryScanner()
+        scanner = self._create_scanner()
 
         with self.progress_bar_factory.create_progress_bar() as progress:
             task = progress.add_task("Scanning local directory...", total=None)

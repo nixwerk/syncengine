@@ -1,5 +1,6 @@
 """Tests for syncengine/operations.py."""
 
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -97,10 +98,31 @@ class TestMoveToLocalTrash:
         test_file.write_text("test content")
 
         with patch("syncengine.operations.datetime") as mock_datetime:
-            mock_datetime.now.return_value.strftime.return_value = "20230101_120000"
+            mock_datetime.now.return_value.strftime.return_value = (
+                "20230101_120000_000000"
+            )
             result = move_to_local_trash(test_file, tmp_path)
 
-        assert "20230101_120000" in str(result)
+        assert "20230101_120000_000000" in str(result)
+
+    def test_repeated_trash_paths_within_same_second(self, tmp_path: Path):
+        """Keep repeated deletions of one path in separate trash directories."""
+        file_path = tmp_path / "test_file.txt"
+        file_path.write_text("first deletion")
+        timestamps = [
+            datetime(2023, 1, 1, 12, 0, 0, 1),
+            datetime(2023, 1, 1, 12, 0, 0, 2),
+        ]
+
+        with patch("syncengine.operations.datetime") as mock_datetime:
+            mock_datetime.now.side_effect = timestamps
+            first_path = move_to_local_trash(file_path, tmp_path)
+            file_path.write_text("second deletion")
+            second_path = move_to_local_trash(file_path, tmp_path)
+
+        assert first_path != second_path
+        assert first_path.read_text() == "first deletion"
+        assert second_path.read_text() == "second deletion"
 
 
 class TestRenameLocalFile:
@@ -241,6 +263,24 @@ class TestSyncOperationsDownloadFile:
             file_id="abc123",
             output_path=local_path,
             progress_callback=progress_cb,
+        )
+
+    def test_download_uses_explicit_download_id(self, tmp_path: Path):
+        mock_client = MagicMock()
+        mock_entry = MagicMock()
+        mock_entry.id = 42
+        mock_entry.hash = "content-hash"
+        mock_entry.download_id = "opaque-download-id"
+        remote_file = DestinationFile(entry=mock_entry, relative_path="remote/file.txt")
+        ops = SyncOperations(mock_client)
+        local_path = tmp_path / "downloaded.txt"
+
+        ops.download_file(destination_file=remote_file, local_path=local_path)
+
+        mock_client.download_file.assert_called_once_with(
+            file_id="opaque-download-id",
+            output_path=local_path,
+            progress_callback=None,
         )
 
 

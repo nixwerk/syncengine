@@ -36,24 +36,22 @@ class SyncMode(str, Enum):
 
     @classmethod
     def from_string(cls, value: str) -> "SyncMode":
-        """Parse sync mode from string, supporting abbreviations.
+        """Parse a sync mode from its name, abbreviation, or legacy alias.
 
-        Args:
-            value: Mode string (full name or abbreviation)
-
-        Returns:
-            SyncMode enum value
-
-        Raises:
-            ValueError: If mode string is not recognized
+        Supported aliases are ``tw``, ``std``, ``sb``, ``dts``, ``db``,
+        ``ltc``, ``lb``, ``ctl``, ``cb``, ``localToCloud``, ``cloudToLocal``,
+        ``localBackup``, and ``cloudBackup``.
 
         Examples:
-            >>> SyncMode.from_string("twoWay")
-            SyncMode.TWO_WAY
-            >>> SyncMode.from_string("tw")
-            SyncMode.TWO_WAY
-            >>> SyncMode.from_string("std")
-            SyncMode.SOURCE_TO_DESTINATION
+            >>> SyncMode.from_string("twoWay").name
+            'TWO_WAY'
+            >>> SyncMode.from_string("localToCloud").name
+            'SOURCE_TO_DESTINATION'
+            >>> SyncMode.from_string("tw").name
+            'TWO_WAY'
+
+        Raises:
+            ValueError: If the value is not a supported mode or alias.
         """
         # Map of abbreviations and legacy aliases to full names
         abbreviations = {
@@ -126,26 +124,6 @@ class SyncMode(str, Enum):
         """Check if this mode syncs in both directions."""
         return self == SyncMode.TWO_WAY
 
-    @property
-    def requires_source_scan(self) -> bool:
-        """Check if this mode requires scanning source files.
-
-        We need to scan source files if we might upload, delete at source,
-        or download (to compare against existing source files for idempotency).
-        """
-        return self.allows_upload or self.allows_source_delete or self.allows_download
-
-    @property
-    def requires_destination_scan(self) -> bool:
-        """Check if this mode requires scanning destination files.
-
-        We need to scan destination files if we might download, delete at destination,
-        or upload (to compare against existing destination files for idempotency).
-        """
-        return (
-            self.allows_download or self.allows_destination_delete or self.allows_upload
-        )
-
     def __str__(self) -> str:
         """Return string representation."""
         return self.value
@@ -205,10 +183,10 @@ class InitialSyncPreference(str, Enum):
             ValueError: If preference string is not recognized
 
         Examples:
-            >>> InitialSyncPreference.from_string("merge")
-            InitialSyncPreference.MERGE
-            >>> InitialSyncPreference.from_string("source_wins")
-            InitialSyncPreference.SOURCE_WINS
+            >>> InitialSyncPreference.from_string("merge").name
+            'MERGE'
+            >>> InitialSyncPreference.from_string("source_wins").name
+            'SOURCE_WINS'
         """
         # Normalize input
         normalized = value.lower().replace("-", "_")

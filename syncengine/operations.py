@@ -38,8 +38,9 @@ def move_to_local_trash(
     """Move a file to the local trash directory.
 
     The file will be moved to the trash directory at the sync root,
-    preserving its relative path structure. A timestamp is added to
-    avoid name collisions when the same file is deleted multiple times.
+    preserving its relative path structure. A microsecond-resolution
+    timestamp is added to avoid name collisions when the same file is
+    deleted multiple times.
 
     Args:
         file_path: Path to the file to move to trash
@@ -67,7 +68,7 @@ def move_to_local_trash(
         relative_path = Path(file_path.name)
 
     # Create a timestamped trash path to avoid collisions
-    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     trash_path = trash_dir / f"{timestamp}" / relative_path
 
     # Ensure parent directory exists

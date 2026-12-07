@@ -3,15 +3,38 @@
 import logging
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from stat import S_ISREG
-from typing import Any, Optional
+from typing import Any, Generic, Optional, TypeVar
 
-from .constants import DEFAULT_IGNORE_FILE_NAME
+from .constants import DEFAULT_IGNORE_FILE_NAME, DEFAULT_LOCAL_TRASH_DIR_NAME
 from .ignore import IgnoreFileManager
 from .protocols import FileEntryProtocol
 
 logger = logging.getLogger(__name__)
+
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class ScanIssue:
+    """An error encountered while scanning a local or remote path."""
+
+    path: Path
+    error: Exception
+
+
+@dataclass
+class ScanResult(Generic[T]):
+    """Files returned by a scan and any paths that could not be observed."""
+
+    files: list[T]
+    issues: list[ScanIssue]
+
+    @property
+    def complete(self) -> bool:
+        return not self.issues
 
 
 @dataclass
@@ -212,7 +235,6 @@ class DestinationFile:
         """Last modification time (Unix timestamp)."""
         if self.entry.updated_at:
             # Parse ISO timestamp string to datetime then to Unix timestamp
-            from datetime import datetime
 
             try:
                 # Handle various ISO formats
@@ -220,6 +242,8 @@ class DestinationFile:
                 if timestamp_str.endswith("Z"):
                     timestamp_str = timestamp_str[:-1] + "+00:00"
                 dt = datetime.fromisoformat(timestamp_str)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
                 return dt.timestamp()
             except (ValueError, AttributeError):
                 return None
@@ -232,43 +256,37 @@ class DestinationFile:
 
     @property
     def hash(self) -> str:
-        """Destination file entry hash (MD5)."""
+        """Content hash for comparison, never a download address."""
         return self.entry.hash
 
     def get_download_identifier(self) -> str:
-        """Get the identifier to use for download operations.
+        """Return the remote address used by the storage download API.
 
-        By default, returns the hash field which is appropriate for most
-        cloud storage services (e.g., Drime, Google Drive, Dropbox, OneDrive).
-        The hash typically contains the content-based identifier or opaque file ID
-        that the storage API uses for download operations.
+        New adapters should provide ``entry.download_id``. For compatibility,
+        entries without it continue to use a non-empty ``entry.hash``. The hash
+        remains content metadata and is never the preferred address.
 
-        Services can subclass DestinationFile to override this method if they
-        need different behavior (e.g., combining multiple fields, using a
-        different identifier format).
-
-        Returns:
-            File identifier for download operations (from entry.hash by default)
-
-        Examples:
-            >>> # Default behavior - returns hash
-            >>> dest_file.get_download_identifier()
-            'MTEyNDUwfHBhZA'  # Base64-encoded identifier for Drime
-
-            >>> # Custom service could override to use different field
-            >>> class CustomDestinationFile(DestinationFile):
-            ...     def get_download_identifier(self) -> str:
-            ...         return f"{self.entry.metadata['bucket']}/{self.entry.hash}"
+        Raises:
+            ValueError: If neither a download ID nor a legacy hash is available.
         """
-        return self.entry.hash
+        download_id = getattr(self.entry, "download_id", None)
+        if isinstance(download_id, str) and download_id:
+            return download_id
+        if self.entry.hash:
+            return self.entry.hash
+        raise ValueError(
+            f"Destination entry {self.id} has no download identifier or legacy hash"
+        )
 
 
 class DirectoryScanner:
     """Scans directories and builds file lists.
 
-    Supports ignore files for gitignore-style pattern matching.
+    Supports a documented gitignore-like pattern subset, not full Git semantics.
     When scanning a directory, any ignore file (e.g., .syncignore) in that directory
     or its subdirectories will be loaded and applied hierarchically.
+    The fast os.walk scanner is the default. Set use_recursive_fallback=True to select
+    the recursive scandir implementation.
 
     Examples:
         >>> scanner = DirectoryScanner()
@@ -286,6 +304,8 @@ class DirectoryScanner:
         exclude_dot_files: bool = False,
         use_ignore_files: bool = True,
         ignore_file_name: str = DEFAULT_IGNORE_FILE_NAME,
+        local_trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME,
+        use_recursive_fallback: bool = False,
     ):
         """Initialize directory scanner.
 
@@ -294,11 +314,14 @@ class DirectoryScanner:
             exclude_dot_files: Whether to exclude files/folders starting with dot
             use_ignore_files: Whether to load ignore files from directories
             ignore_file_name: Name of the ignore file (default: ".syncignore")
+            use_recursive_fallback: Enable recursive scandir fallback (default: False).
         """
         self.ignore_patterns = ignore_patterns or []
         self.exclude_dot_files = exclude_dot_files
         self.use_ignore_files = use_ignore_files
         self.ignore_file_name = ignore_file_name
+        self.local_trash_dir_name = local_trash_dir_name
+        self.use_recursive_fallback = use_recursive_fallback
         self._ignore_manager: Optional[IgnoreFileManager] = None
 
     def _init_ignore_manager(self, base_path: Path) -> IgnoreFileManager:
@@ -313,6 +336,7 @@ class DirectoryScanner:
         manager = IgnoreFileManager(
             base_path=base_path,
             ignore_file_name=self.ignore_file_name,
+            local_trash_dir_name=self.local_trash_dir_name,
         )
 
         # Load CLI patterns first (they apply globally)
@@ -413,36 +437,19 @@ class DirectoryScanner:
     def scan_source(
         self, directory: Path, base_path: Optional[Path] = None
     ) -> list[SourceFile]:
-        """Recursively scan a source directory.
+        """Scan a source directory and return discovered files."""
+        return self.scan_source_with_health(directory, base_path).files
 
-        This method scans a directory tree using os.walk() for efficient
-        traversal. It loads ignore files from each directory and
-        applies their rules hierarchically.
-
-        Uses os.walk() with optimized string operations for maximum performance
-        on large directory trees.
-
-        Args:
-            directory: Directory to scan
-            base_path: Base path for calculating relative paths (defaults to directory)
-
-        Returns:
-            List of SourceFile objects
-
-        Examples:
-            >>> scanner = DirectoryScanner()
-            >>> files = scanner.scan_source(Path("/home/user/documents"))
-            >>> for f in files:
-            ...     print(f.relative_path)
-        """
+    def scan_source_with_health(
+        self, directory: Path, base_path: Optional[Path] = None
+    ) -> ScanResult[SourceFile]:
+        """Scan a source directory and retain any access or stat errors."""
         if base_path is None:
             base_path = directory
-            # Initialize ignore manager for new scan
             if self.use_ignore_files:
                 self._ignore_manager = self._init_ignore_manager(base_path)
             else:
                 self._ignore_manager = None
-                # Still need to apply CLI patterns
                 if self.ignore_patterns:
                     self._ignore_manager = IgnoreFileManager(
                         base_path=base_path,
@@ -450,41 +457,34 @@ class DirectoryScanner:
                     )
                     self._ignore_manager.load_cli_patterns(self.ignore_patterns)
 
-        # Use fast path with os.walk() and string operations
-        return self._scan_source_fast(directory, base_path)
+        if self.use_recursive_fallback:
+            return self._scan_source_recursive_with_health(directory, base_path)
+        return self._scan_source_fast_with_health(directory, base_path)
 
-    def _scan_source_fast(self, directory: Path, base_path: Path) -> list[SourceFile]:
-        """Fast source directory scan using os.walk() and string operations.
-
-        This method minimizes object creation and uses string operations
-        instead of Path objects where possible for maximum performance.
-
-        Args:
-            directory: Directory to scan
-            base_path: Base path for calculating relative paths
-
-        Returns:
-            List of SourceFile objects
-        """
+    def _scan_source_fast_with_health(
+        self, directory: Path, base_path: Path
+    ) -> ScanResult[SourceFile]:
+        """Scan with os.walk while recording paths that could not be observed."""
         files: list[SourceFile] = []
+        issues: list[ScanIssue] = []
 
-        # Convert to string once and prepare for path calculations
         base_path_str = str(base_path)
         if not base_path_str.endswith(os.sep):
             base_path_str += os.sep
         base_len = len(base_path_str)
-
-        # Use forward slash for cross-platform compatibility
         use_posix = os.sep != "/"
 
-        # Track directories to skip (ignored directories)
-        # os.walk with topdown=True allows modifying dirs in-place to skip subtrees
+        def record_walk_error(error: OSError) -> None:
+            path = Path(error.filename) if error.filename else directory
+            issues.append(ScanIssue(path, error))
 
         try:
             for dirpath, dirnames, filenames in os.walk(
-                str(directory), topdown=True, followlinks=False
+                str(directory),
+                topdown=True,
+                followlinks=False,
+                onerror=record_walk_error,
             ):
-                # Calculate relative path for this directory
                 if len(dirpath) > base_len:
                     dir_rel_path = dirpath[base_len:]
                     if use_posix:
@@ -492,160 +492,109 @@ class DirectoryScanner:
                 else:
                     dir_rel_path = ""
 
-                # Load ignore file from this directory if enabled
                 if self.use_ignore_files and self._ignore_manager is not None:
                     ignore_file = os.path.join(dirpath, self.ignore_file_name)
                     if os.path.isfile(ignore_file):
                         self._ignore_manager.load_from_file_path(ignore_file)
 
-                # Filter directories in-place to skip ignored ones
-                # This prevents os.walk from descending into them
                 dirs_to_remove = []
                 for dirname in dirnames:
-                    # Build relative path for this directory
-                    if dir_rel_path:
-                        subdir_rel = f"{dir_rel_path}/{dirname}"
-                    else:
-                        subdir_rel = dirname
-
+                    subdir_rel = (
+                        f"{dir_rel_path}/{dirname}" if dir_rel_path else dirname
+                    )
                     if self._should_ignore_fast(dirname, subdir_rel, is_dir=True):
                         dirs_to_remove.append(dirname)
 
-                # Remove ignored directories (modifying in place)
-                for d in dirs_to_remove:
-                    dirnames.remove(d)
+                for dirname in dirs_to_remove:
+                    dirnames.remove(dirname)
 
-                # Process files in this directory
                 for filename in filenames:
-                    # Skip ignore files
                     if filename == self.ignore_file_name:
                         continue
 
-                    # Build relative path
-                    if dir_rel_path:
-                        file_rel_path = f"{dir_rel_path}/{filename}"
-                    else:
-                        file_rel_path = filename
-
-                    # Check if file should be ignored
+                    file_rel_path = (
+                        f"{dir_rel_path}/{filename}" if dir_rel_path else filename
+                    )
                     if self._should_ignore_fast(filename, file_rel_path, is_dir=False):
                         continue
 
-                    # Build absolute path and get stat
                     abs_path = os.path.join(dirpath, filename)
                     try:
                         stat_result = os.stat(abs_path, follow_symlinks=False)
-                        # Only include regular files
                         if not S_ISREG(stat_result.st_mode):
                             continue
-
-                        source_file = SourceFile.from_stat_fast(
-                            abs_path, file_rel_path, stat_result
+                        files.append(
+                            SourceFile.from_stat_fast(
+                                abs_path, file_rel_path, stat_result
+                            )
                         )
-                        files.append(source_file)
-                    except (OSError, PermissionError):
-                        # Skip files we can't stat
-                        continue
+                    except OSError as error:
+                        issues.append(ScanIssue(Path(abs_path), error))
+        except OSError as error:
+            path = Path(error.filename) if error.filename else directory
+            issues.append(ScanIssue(path, error))
 
-        except PermissionError:
-            # Skip directories we can't read
-            pass
+        return ScanResult(files, issues)
 
-        return files
-
-    def _scan_source_recursive(
+    def _scan_source_recursive_with_health(
         self, directory: Path, base_path: Path
-    ) -> list[SourceFile]:
-        """Original recursive scan using os.scandir().
-
-        Kept for compatibility and cases where os.walk() behavior differs.
-
-        Args:
-            directory: Directory to scan
-            base_path: Base path for calculating relative paths
-
-        Returns:
-            List of SourceFile objects
-        """
-        files: list[SourceFile] = []
+    ) -> ScanResult[SourceFile]:
+        """Recursively scan a source directory and retain access errors."""
+        result = ScanResult[SourceFile](files=[], issues=[])
 
         try:
-            # Load ignore file from this directory if it exists
             if self.use_ignore_files and self._ignore_manager is not None:
                 self._ignore_manager.load_from_directory(directory)
 
-            # Use os.scandir() for efficient directory scanning with cached stat
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    item_path = Path(entry.path)
                     try:
-                        # Get cached stat info - on most platforms (Linux, Windows),
-                        # this uses cached info from the directory listing itself.
                         is_dir = entry.is_dir(follow_symlinks=False)
                         is_file = entry.is_file(follow_symlinks=False)
-
-                        # Check if should be ignored using the entry name directly
-                        item_path = Path(entry.path)
                         if self._should_ignore_name(
                             entry.name, item_path, base_path, is_dir=is_dir
                         ):
                             continue
 
                         if is_file:
-                            try:
-                                # Get stat result - cached on most platforms
-                                stat_result = entry.stat(follow_symlinks=False)
-                                source_file = SourceFile.from_dir_entry(
-                                    entry, base_path, stat_result
-                                )
-                                files.append(source_file)
-                            except (OSError, PermissionError):
-                                # Skip files we can't read
-                                continue
-                        elif is_dir:
-                            # Recursively scan subdirectories
-                            files.extend(
-                                self._scan_source_recursive(item_path, base_path)
+                            stat_result = entry.stat(follow_symlinks=False)
+                            result.files.append(
+                                SourceFile.from_dir_entry(entry, base_path, stat_result)
                             )
-                    except (OSError, PermissionError):
-                        # Skip entries we can't access
-                        continue
-        except PermissionError:
-            # Skip directories we can't read
-            pass
+                        elif is_dir:
+                            child_result = self._scan_source_recursive_with_health(
+                                item_path, base_path
+                            )
+                            result.files.extend(child_result.files)
+                            result.issues.extend(child_result.issues)
+                    except OSError as error:
+                        result.issues.append(ScanIssue(item_path, error))
+        except OSError as error:
+            result.issues.append(ScanIssue(directory, error))
 
-        return files
+        return result
 
     def scan_source_single_level(
         self,
         directory: Path,
         base_path: Optional[Path] = None,
     ) -> tuple[list[SourceFile], list[str]]:
-        """Scan a single level of a source directory (non-recursive).
+        """Scan one directory level and return files and child paths."""
+        result, subdirs = self.scan_source_single_level_with_health(
+            directory, base_path
+        )
+        return result.files, subdirs
 
-        This method is optimized for incremental sync - it returns both files
-        and subdirectory names without descending into subdirectories.
-        This allows the caller to decide which subdirectories to traverse
-        based on comparison with destination state.
-
-        Args:
-            directory: Directory to scan
-            base_path: Base path for calculating relative paths (defaults to directory)
-
-        Returns:
-            Tuple of (list of SourceFile objects, list of subdirectory relative paths)
-
-        Examples:
-            >>> scanner = DirectoryScanner()
-            >>> files, subdirs = scanner.scan_source_single_level(Path("/sync"))
-            >>> # files contains SourceFile objects for files in /sync
-            >>> # subdirs contains relative paths like "subdir1", "subdir2"
-        """
-        # Initialize ignore manager only on first call (when scanning root directory)
-        # or when base_path changes
+    def scan_source_single_level_with_health(
+        self,
+        directory: Path,
+        base_path: Optional[Path] = None,
+    ) -> tuple[ScanResult[SourceFile], list[str]]:
+        """Scan one level and retain any paths that could not be observed."""
         if base_path is None:
             base_path = directory
 
-        # Initialize ignore manager if not already initialized or if base_path changed
         if self._ignore_manager is None or (
             self._ignore_manager.base_path is not None
             and self._ignore_manager.base_path != base_path
@@ -653,7 +602,6 @@ class DirectoryScanner:
             if self.use_ignore_files:
                 self._ignore_manager = self._init_ignore_manager(base_path)
             elif self.ignore_patterns:
-                # Still need to apply CLI patterns even without ignore files
                 self._ignore_manager = IgnoreFileManager(
                     base_path=base_path,
                     ignore_file_name=self.ignore_file_name,
@@ -661,16 +609,13 @@ class DirectoryScanner:
                 self._ignore_manager.load_cli_patterns(self.ignore_patterns)
 
         files: list[SourceFile] = []
+        issues: list[ScanIssue] = []
         subdirs: list[str] = []
-
-        # Convert to strings for fast path operations
         base_path_str = str(base_path)
         if not base_path_str.endswith(os.sep):
             base_path_str += os.sep
         base_len = len(base_path_str)
         use_posix = os.sep != "/"
-
-        # Calculate relative path for this directory
         dir_str = str(directory)
         if len(dir_str) > base_len:
             dir_rel_path = dir_str[base_len:]
@@ -680,56 +625,40 @@ class DirectoryScanner:
             dir_rel_path = ""
 
         try:
-            # Load ignore file from this directory if enabled
             if self.use_ignore_files and self._ignore_manager is not None:
                 ignore_file = os.path.join(dir_str, self.ignore_file_name)
                 if os.path.isfile(ignore_file):
                     self._ignore_manager.load_from_file_path(ignore_file)
 
-            # Use os.scandir() for efficient single-level scan
             with os.scandir(directory) as entries:
                 for entry in entries:
+                    item_path = Path(entry.path)
                     try:
                         name = entry.name
-
-                        # Skip ignore files
                         if name == self.ignore_file_name:
                             continue
-
-                        # Build relative path
-                        if dir_rel_path:
-                            rel_path = f"{dir_rel_path}/{name}"
-                        else:
-                            rel_path = name
-
+                        rel_path = f"{dir_rel_path}/{name}" if dir_rel_path else name
                         is_dir = entry.is_dir(follow_symlinks=False)
                         is_file = entry.is_file(follow_symlinks=False)
-
-                        # Check if should be ignored
                         if self._should_ignore_fast(name, rel_path, is_dir=is_dir):
                             continue
 
                         if is_file:
-                            try:
-                                stat_result = entry.stat(follow_symlinks=False)
-                                if S_ISREG(stat_result.st_mode):
-                                    source_file = SourceFile.from_stat_fast(
+                            stat_result = entry.stat(follow_symlinks=False)
+                            if S_ISREG(stat_result.st_mode):
+                                files.append(
+                                    SourceFile.from_stat_fast(
                                         entry.path, rel_path, stat_result
                                     )
-                                    files.append(source_file)
-                            except (OSError, PermissionError):
-                                continue
+                                )
                         elif is_dir:
-                            # Add subdirectory relative path for caller to process
                             subdirs.append(rel_path)
+                    except OSError as error:
+                        issues.append(ScanIssue(item_path, error))
+        except OSError as error:
+            issues.append(ScanIssue(directory, error))
 
-                    except (OSError, PermissionError):
-                        continue
-
-        except PermissionError:
-            pass
-
-        return files, subdirs
+        return ScanResult(files, issues), subdirs
 
     def scan_destination(
         self, entries_with_paths: list[tuple[FileEntryProtocol, str]]

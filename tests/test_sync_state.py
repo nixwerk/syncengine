@@ -421,6 +421,15 @@ class TestSyncState:
         assert d["last_sync"] == "2025-01-15T10:30:00"
         assert set(d["synced_files"]) == {"file1.txt", "file2.txt"}
 
+        assert d["source_file_hashes"] == {}
+        assert not {
+            "local_path",
+            "remote_path",
+            "local_tree",
+            "remote_tree",
+            "local_file_hashes",
+        }.intersection(d)
+
     def test_from_dict_v2(self):
         """Test creation from v2 dictionary format."""
         d = {
@@ -437,6 +446,22 @@ class TestSyncState:
         assert state.version == 2
         assert state.source_path == "/home/user/sync"
         assert state.last_sync == "2025-01-15T10:30:00"
+
+    def test_from_dict_v2_legacy_aliases(self):
+        data = {
+            "version": 2,
+            "local_path": "/legacy/source",
+            "remote_path": "/legacy/destination",
+            "local_tree": {"tree": {}, "file_ids": {}},
+            "remote_tree": {"tree": {}, "ids": {}},
+            "local_file_hashes": {"legacy.txt": "hash123"},
+        }
+
+        state = SyncState.from_dict(data)
+
+        assert state.source_path == "/legacy/source"
+        assert state.destination_path == "/legacy/destination"
+        assert state.source_file_hashes == {"legacy.txt": "hash123"}
 
     def test_from_dict_v1_legacy(self):
         """Test creation from v1 legacy dictionary format."""

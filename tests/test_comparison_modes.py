@@ -5,11 +5,14 @@ whether files match or differ, and that the appropriate sync actions are taken.
 """
 
 import hashlib
+import os
+from datetime import datetime, timezone
+from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
 
-from syncengine.comparator import FileComparator, SyncAction
+from syncengine.comparator import FileComparator, SyncAction, _compute_md5
 from syncengine.models import ComparisonMode
 from syncengine.modes import SyncMode
 from syncengine.scanner import DestinationFile, SourceFile
@@ -79,6 +82,116 @@ class TestComparisonModeHashThenMtime:
         # HASH_THEN_MTIME: Hash detects difference, mtime determines direction
         assert decision.action == SyncAction.UPLOAD
         assert "newer" in decision.reason.lower()
+
+    def test_hash_then_mtime_without_hash_same_mtime_skips(self, tmp_path):
+        source_path = tmp_path / "source.txt"
+        source_path.write_text("same-size")
+        os.utime(source_path, (2000, 2000))
+        source = SourceFile.from_path(source_path, tmp_path)
+        entry = MagicMock()
+        entry.id = 1
+        entry.hash = None
+        entry.file_size = source.size
+        entry.updated_at = "1970-01-01T00:33:20Z"
+        destination = DestinationFile(entry, "source.txt")
+        comparator = FileComparator(SyncMode.TWO_WAY)
+
+        decision = comparator.compare_files(
+            {"source.txt": source}, {"source.txt": destination}
+        )[0]
+
+        assert decision.action == SyncAction.SKIP
+
+    def test_hash_then_mtime_without_hash_different_mtime_does_not_match(
+        self, tmp_path
+    ):
+        source_path = tmp_path / "source.txt"
+        source_path.write_text("same-size")
+        os.utime(source_path, (2000, 2000))
+        source = SourceFile.from_path(source_path, tmp_path)
+        entry = MagicMock()
+        entry.id = 1
+        entry.hash = None
+        entry.file_size = source.size
+        entry.updated_at = "1970-01-01T00:16:30Z"
+        destination = DestinationFile(entry, "source.txt")
+        comparator = FileComparator(SyncMode.TWO_WAY)
+
+        decision = comparator.compare_files(
+            {"source.txt": source}, {"source.txt": destination}
+        )[0]
+
+        assert decision.action == SyncAction.UPLOAD
+
+    def test_hash_then_mtime_without_hash_or_mtime_does_not_match(self, tmp_path):
+        source_path = tmp_path / "source.txt"
+        source_path.write_text("same-size")
+        source = SourceFile.from_path(source_path, tmp_path)
+        entry = MagicMock()
+        entry.id = 1
+        entry.hash = None
+        entry.file_size = source.size
+        entry.updated_at = None
+        destination = DestinationFile(entry, "source.txt")
+        comparator = FileComparator(SyncMode.TWO_WAY)
+
+        decision = comparator.compare_files(
+            {"source.txt": source}, {"source.txt": destination}
+        )[0]
+
+        assert decision.action == SyncAction.UPLOAD
+        assert "neither hash nor mtime" in decision.reason
+
+    def test_size_and_mtime_without_destination_mtime_does_not_match(self, tmp_path):
+        source_path = tmp_path / "source.txt"
+        source_path.write_text("same-size")
+        source = SourceFile.from_path(source_path, tmp_path)
+        entry = MagicMock()
+        entry.id = 1
+        entry.hash = "unused"
+        entry.file_size = source.size
+        entry.updated_at = None
+        destination = DestinationFile(entry, "source.txt")
+        comparator = FileComparator(
+            SyncMode.TWO_WAY, comparison_mode=ComparisonMode.SIZE_AND_MTIME
+        )
+
+        decision = comparator.compare_files(
+            {"source.txt": source}, {"source.txt": destination}
+        )[0]
+
+        assert decision.action == SyncAction.UPLOAD
+        assert "mtime unavailable" in decision.reason
+
+    def test_hash_computation_reads_in_chunks(self, tmp_path, monkeypatch):
+        payload = b"x" * (3 * 1024 * 1024)
+        path = tmp_path / "large.bin"
+        path.write_bytes(payload)
+        original_open = Path.open
+        read_sizes = []
+
+        class ChunkReader:
+            def __init__(self, file_path):
+                self.stream = original_open(file_path, "rb")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                self.stream.close()
+
+            def read(self, size=-1):
+                read_sizes.append(size)
+                assert size > 0
+                return self.stream.read(size)
+
+        def tracked_open(file_path, *args, **kwargs):
+            return ChunkReader(file_path)
+
+        monkeypatch.setattr(Path, "open", tracked_open)
+
+        assert _compute_md5(path) == hashlib.md5(payload).hexdigest()
+        assert len(read_sizes) > 1
 
     def test_different_size_newer_source_uploads(self, tmp_path):
         """HASH_THEN_MTIME: Different sizes, mtime determines direction."""
@@ -278,15 +391,14 @@ class TestComparisonModeSizeAndMtime:
         source = SourceFile.from_path(source_file, tmp_path)
 
         # Create mock destination with same size and mtime
-        from datetime import datetime
 
         dest_entry = MagicMock()
         dest_entry.id = 1
         dest_entry.hash = "any_hash"
         dest_entry.file_size = 12
-        dest_entry.updated_at = datetime.utcfromtimestamp(current_mtime).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        dest_entry.updated_at = datetime.fromtimestamp(
+            current_mtime, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         dest = DestinationFile(dest_entry, "source.txt")
 
         comparator = FileComparator(
@@ -375,15 +487,14 @@ class TestComparisonModeMtimeOnly:
         source = SourceFile.from_path(source_file, tmp_path)
 
         # Create mock destination with same mtime but different size
-        from datetime import datetime
 
         dest_entry = MagicMock()
         dest_entry.id = 1
         dest_entry.hash = "any_hash"
         dest_entry.file_size = 999  # Different size
-        dest_entry.updated_at = datetime.utcfromtimestamp(current_mtime).strftime(
-            "%Y-%m-%dT%H:%M:%SZ"
-        )
+        dest_entry.updated_at = datetime.fromtimestamp(
+            current_mtime, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
         dest = DestinationFile(dest_entry, "source.txt")
 
         comparator = FileComparator(

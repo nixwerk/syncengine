@@ -3,11 +3,19 @@
 from unittest.mock import MagicMock
 
 from syncengine.protocols import (
+    LEGACY_STORAGE_CAPABILITIES,
     DefaultOutputHandler,
     NullProgressBarContext,
     NullProgressBarFactory,
     NullSpinnerContext,
     NullSpinnerFactory,
+    StorageCapabilities,
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
+    StorageRateLimitError,
+    StorageTransientError,
+    get_storage_capabilities,
 )
 
 
@@ -289,12 +297,32 @@ class TestProtocolConformance:
     def test_runtime_checkable_file_entry(self):
         """Test FileEntryProtocol is runtime checkable."""
         from syncengine.models import FileEntry
-        from syncengine.protocols import FileEntryProtocol
+        from syncengine.protocols import DownloadIdentifierProtocol, FileEntryProtocol
 
         entry = FileEntry(id=1, type="file", name="test.txt")
 
         # Should be recognized as conforming to protocol
         assert isinstance(entry, FileEntryProtocol)
+
+        assert isinstance(entry, DownloadIdentifierProtocol)
+
+    def test_legacy_storage_capabilities_are_used_when_adapter_omits_them(self):
+        client = MagicMock()
+
+        assert get_storage_capabilities(client) == LEGACY_STORAGE_CAPABILITIES
+
+    def test_adapter_can_expose_explicit_storage_capabilities(self):
+        capabilities = StorageCapabilities(
+            content_hash=False,
+            content_hash_algorithm=None,
+            modification_time=False,
+            stable_entry_id=True,
+            move=False,
+        )
+        client = MagicMock()
+        client.capabilities = capabilities
+
+        assert get_storage_capabilities(client) == capabilities
 
     def test_runtime_checkable_storage_client(self):
         """Test StorageClientProtocol is runtime checkable."""
@@ -323,3 +351,12 @@ class TestProtocolConformance:
 
         # Mock objects with required methods should work
         assert hasattr(mock_manager, "find_folder_by_name")
+
+    def test_storage_error_classifications(self):
+        rate_limit = StorageRateLimitError("too many requests", retry_after=2.5)
+
+        assert isinstance(StorageNotFoundError(), StorageError)
+        assert isinstance(StorageConflictError(), StorageError)
+        assert isinstance(StorageTransientError(), StorageError)
+        assert isinstance(rate_limit, StorageTransientError)
+        assert rate_limit.retry_after == 2.5

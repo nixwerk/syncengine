@@ -1,8 +1,9 @@
 """Ignore file handling for sync operations.
 
-This module implements gitignore-style pattern matching. It supports
-hierarchical ignore files where ignore files in subdirectories apply
-only to that directory and its descendants.
+This module implements a documented gitignore-like subset, not full Git
+semantics. Escaped special characters are not supported. It also supports
+hierarchical ignore files, where subdirectory files apply only to that
+directory and its descendants.
 
 Supported pattern syntax:
     # Comment lines start with #
@@ -101,7 +102,7 @@ class IgnoreRule:
         return self._pattern_matches(path, filename)
 
     def _pattern_matches(self, full_path: str, filename: str) -> bool:
-        """Check if pattern matches using gitignore-style rules.
+        """Check if pattern matches using the supported ignore-pattern subset.
 
         Args:
             full_path: Full relative path
@@ -160,7 +161,7 @@ class IgnoreRule:
         return fnmatch.fnmatchcase(path, pattern)
 
     def _pattern_to_regex(self, pattern: str) -> str:
-        """Convert a gitignore-style pattern to a regex.
+        """Convert a gitignore-like pattern to a regex.
 
         Args:
             pattern: Gitignore-style pattern with ** support

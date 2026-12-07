@@ -1,0 +1,18 @@
+schema_version = 3
+
+[project]
+uuid = "656399c6-1475-411e-ad15-376616363746"
+name = "syncengine"
+
+[ledgers.taskledger.mounts.data]
+storage = "external"
+root = "../ledger"
+
+[ledgers.taskledger.mounts.runtime]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.logs]
+storage = "user-data"
+
+[ledgers.taskledger.mounts.indexes]
+storage = "cache"

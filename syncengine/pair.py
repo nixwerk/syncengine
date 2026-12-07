@@ -11,15 +11,14 @@ from .modes import SyncMode
 class SyncPair:
     """Defines a synchronization pair between source and destination paths.
 
-    A sync pair specifies how files should be synchronized between a source directory
-    and a destination path, including the sync mode and various options.
-    Supports local-to-local, local-to-cloud, cloud-to-local, and cloud-to-cloud sync.
+    A sync pair specifies a local source path, a destination interpreted by the
+    storage adapter, a synchronization mode, and optional filtering settings.
 
-    Examples:
+    Example:
         >>> pair = SyncPair(
         ...     source=Path("/home/user/Documents"),
-        ...     destination="/Documents",
-        ...     sync_mode=SyncMode.TWO_WAY
+        ...     destination="Documents",
+        ...     sync_mode=SyncMode.TWO_WAY,
         ... )
         >>> pair.alias = "documents"
         >>> pair.ignore = ["*.tmp", "*.log"]
@@ -166,11 +165,11 @@ class SyncPair:
 
         Examples:
             >>> pair = SyncPair.parse_literal("/home/user/docs:/Documents")
-            >>> pair.sync_mode
-            SyncMode.TWO_WAY
+            >>> pair.sync_mode.name
+            'TWO_WAY'
             >>> pair = SyncPair.parse_literal("/home/user/docs:std:/Documents")
-            >>> pair.sync_mode
-            SyncMode.SOURCE_TO_DESTINATION
+            >>> pair.sync_mode.name
+            'SOURCE_TO_DESTINATION'
         """
         import re
 

@@ -51,7 +51,7 @@ Key Components
 5. **SyncOperations**: Executes upload/download/delete operations
 6. **SyncStateManager**: Tracks file history across sync sessions
 7. **DirectoryScanner**: Efficiently scans and indexes files
-8. **IgnoreFileManager**: Handles gitignore-style patterns
+8. **IgnoreFileManager**: Uses a documented gitignore-like subset of patterns
 
 Design Principles
 -----------------

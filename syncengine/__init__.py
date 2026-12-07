@@ -1,22 +1,29 @@
-"""Syncengine - Storage-agnostic file synchronization library.
+"""Storage-agnostic synchronization between a local source and a storage destination.
 
-This library provides a flexible sync engine that can work with any storage
-provider. It supports bidirectional sync, rename detection, and
-gitignore-style pattern matching.
+Applications provide the destination storage adapter and entries-manager factory.
 
-Example usage:
-    >>> from syncengine import SyncPair, SyncMode, DirectoryScanner
+A pair describes the local path, destination path, and synchronization mode:
+
+    >>> from pathlib import Path
+    >>> from syncengine import SyncMode, SyncPair
     >>> pair = SyncPair(
-    ...     source=Path("/home/user/docs"),
-    ...     destination="/Documents",
-    ...     sync_mode=SyncMode.TWO_WAY
+    ...     source=Path("/tmp/source"),
+    ...     destination="backups/source",
+    ...     sync_mode=SyncMode.SOURCE_BACKUP,
     ... )
-    >>> scanner = DirectoryScanner()
-    >>> files = scanner.scan_source(pair.source)
+    >>> pair.destination
+    'backups/source'
 """
 
+from ._version import __version__
 from .comparator import FileComparator, SyncAction, SyncDecision
-from .concurrency import ConcurrencyLimits, SyncPauseController, Semaphore
+from .concurrency import (
+    AsyncSemaphore,
+    AsyncSyncPauseController,
+    ConcurrencyLimits,
+    Semaphore,
+    SyncPauseController,
+)
 from .config import SyncConfigError, load_sync_pairs_from_json
 from .constants import (
     DEFAULT_BATCH_SIZE,
@@ -45,6 +52,16 @@ from .progress import (
     SyncProgressTracker,
 )
 from .protocols import (
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
+    StorageRateLimitError,
+    StorageTransientError,
+    DownloadIdentifierProtocol,
+    LEGACY_STORAGE_CAPABILITIES,
+    StorageCapabilities,
+    StorageCapabilitiesProvider,
+    get_storage_capabilities,
     StorageClientProtocol,
     DefaultOutputHandler,
     FileEntriesManagerProtocol,
@@ -60,7 +77,13 @@ from .protocols import (
     SpinnerContextProtocol,
     SpinnerFactoryProtocol,
 )
-from .scanner import DirectoryScanner, SourceFile, DestinationFile
+from .scanner import (
+    DirectoryScanner,
+    DestinationFile,
+    ScanIssue,
+    ScanResult,
+    SourceFile,
+)
 from .state import (
     SourceItemState,
     SourceTree,
@@ -72,7 +95,6 @@ from .state import (
     build_destination_tree_from_files,
 )
 
-__version__ = "0.1.0"
 
 __all__ = [
     # Version
@@ -86,6 +108,8 @@ __all__ = [
     "SyncPair",
     # Scanner
     "DirectoryScanner",
+    "ScanIssue",
+    "ScanResult",
     "SourceFile",
     "DestinationFile",
     # Comparator
@@ -129,6 +153,16 @@ __all__ = [
     "DEFAULT_STATE_DIR_NAME",
     "format_size",
     # Protocols
+    "StorageConflictError",
+    "StorageError",
+    "StorageNotFoundError",
+    "StorageRateLimitError",
+    "StorageTransientError",
+    "DownloadIdentifierProtocol",
+    "LEGACY_STORAGE_CAPABILITIES",
+    "StorageCapabilities",
+    "StorageCapabilitiesProvider",
+    "get_storage_capabilities",
     "FileEntryProtocol",
     "StorageClientProtocol",
     "FileEntriesManagerProtocol",
@@ -144,9 +178,11 @@ __all__ = [
     "NullProgressBarContext",
     "NullProgressBarFactory",
     # Concurrency
+    "AsyncSemaphore",
+    "AsyncSyncPauseController",
+    "ConcurrencyLimits",
     "Semaphore",
     "SyncPauseController",
-    "ConcurrencyLimits",
     # Progress
     "SyncProgressEvent",
     "SyncProgressInfo",

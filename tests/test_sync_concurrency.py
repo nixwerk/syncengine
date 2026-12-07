@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from syncengine.concurrency import (
+from syncengine import (
     AsyncSemaphore,
     AsyncSyncPauseController,
     ConcurrencyLimits,

@@ -1,13 +1,24 @@
 """File comparison logic for sync operations."""
 
+import hashlib
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 from .models import ComparisonMode
 from .modes import SyncMode
 from .scanner import DestinationFile, SourceFile
 from .state import DestinationTree, SourceTree
+
+
+def _compute_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.md5(usedforsecurity=False)
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
 
 if TYPE_CHECKING:
     from .modes import InitialSyncPreference
@@ -90,6 +101,7 @@ class FileComparator:
         is_initial_sync: bool = False,
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
         comparison_mode: ComparisonMode = ComparisonMode.HASH_THEN_MTIME,
+        force_upload_paths: Optional[set[str]] = None,
     ):
         """Initialize file comparator.
 
@@ -112,6 +124,7 @@ class FileComparator:
                                     and sync_mode=TWO_WAY)
             comparison_mode: How to compare files (hash, size, mtime). Defaults
                            to HASH_THEN_MTIME for backward compatibility.
+            force_upload_paths: Relative paths to upload regardless of comparison.
         """
         self.sync_mode = sync_mode
         self.comparison_mode = comparison_mode
@@ -119,6 +132,7 @@ class FileComparator:
         self.previous_source_tree = previous_source_tree
         self.previous_destination_tree = previous_destination_tree
         self.force_upload = force_upload
+        self.force_upload_paths = force_upload_paths or set()
         self.force_download = force_download
         self.is_initial_sync = is_initial_sync
         self.initial_sync_preference = initial_sync_preference
@@ -221,19 +235,8 @@ class FileComparator:
         source_file: SourceFile,
         destination_file: DestinationFile,
     ) -> tuple[bool, str]:
-        """Check if files match according to comparison mode.
-
-        This method only determines IF files are considered identical based on
-        the configured comparison mode (SIZE_ONLY, HASH_ONLY, etc.).
-
-        If files DON'T match, the calling code (_compare_single_file) will use
-        mtime to determine WHICH DIRECTION to sync (upload vs download).
-
-        Returns:
-            Tuple of (files_match: bool, reason: str)
-        """
+        """Check whether files match under the configured comparison mode."""
         if self.comparison_mode == ComparisonMode.SIZE_ONLY:
-            # SIZE_ONLY: Files match if sizes are equal
             if source_file.size == destination_file.size:
                 return True, "Files are identical (same size)"
             return (
@@ -241,80 +244,64 @@ class FileComparator:
                 f"Different sizes ({source_file.size} vs {destination_file.size})",
             )
 
-        elif self.comparison_mode == ComparisonMode.SIZE_AND_MTIME:
-            # SIZE_AND_MTIME: Files match if size AND mtime match
+        if self.comparison_mode == ComparisonMode.SIZE_AND_MTIME:
             if source_file.size != destination_file.size:
                 return (
                     False,
                     f"Different sizes ({source_file.size} vs {destination_file.size})",
                 )
-
-            # Check mtime with 2-second tolerance
             if destination_file.mtime is None:
-                # No mtime available - fall back to size-only
-                return True, "Files are identical (same size, no mtime)"
-
-            time_diff = abs(source_file.mtime - destination_file.mtime)
-            if time_diff < 2:
+                return (
+                    False,
+                    "Cannot verify identical files: destination mtime unavailable",
+                )
+            if abs(source_file.mtime - destination_file.mtime) < 2:
                 return True, "Files are identical (same size and mtime)"
             return False, "Different modification times"
 
-        elif self.comparison_mode == ComparisonMode.MTIME_ONLY:
-            # MTIME_ONLY: Files match if mtime matches (within tolerance)
+        if self.comparison_mode == ComparisonMode.MTIME_ONLY:
             if destination_file.mtime is None:
-                # No mtime - cannot compare
                 return False, "Cannot compare (no destination mtime)"
-
-            time_diff = abs(source_file.mtime - destination_file.mtime)
-            if time_diff < 2:
+            if abs(source_file.mtime - destination_file.mtime) < 2:
                 return True, "Files are identical (same mtime)"
             return False, "Different modification times"
 
-        elif self.comparison_mode == ComparisonMode.HASH_ONLY:
-            # HASH_ONLY: Files match ONLY if hashes match (strict)
+        if self.comparison_mode == ComparisonMode.HASH_ONLY:
             if not destination_file.hash:
                 raise ValueError(
                     f"HASH_ONLY mode requires destination hash for {source_file.path}"
                 )
-
-            # Compute source hash
-            import hashlib
-
             try:
-                with open(source_file.path, "rb") as f:
-                    source_hash = hashlib.md5(f.read()).hexdigest()
+                source_hash = _compute_md5(source_file.path)
+            except OSError as error:
+                return False, f"Cannot read source file: {error}"
+            if source_hash == destination_file.hash:
+                return True, "Files are identical (same hash)"
+            return False, "Content differs (hash mismatch)"
 
-                if source_hash == destination_file.hash:
-                    return True, "Files are identical (same hash)"
+        if source_file.size != destination_file.size:
+            return (
+                False,
+                f"Different sizes ({source_file.size} vs {destination_file.size})",
+            )
+
+        if destination_file.hash:
+            try:
+                source_hash = _compute_md5(source_file.path)
+            except OSError as error:
+                return False, f"Cannot read source file: {error}"
+            if source_hash != destination_file.hash:
                 return False, "Content differs (hash mismatch)"
-            except OSError as e:
-                # Can't read file - treat as mismatch
-                return False, f"Cannot read source file: {e}"
-
-        else:  # HASH_THEN_MTIME (default)
-            # First check sizes (quick check)
-            if source_file.size != destination_file.size:
-                return (
-                    False,
-                    f"Different sizes ({source_file.size} vs {destination_file.size})",
-                )
-
-            # Sizes match - check hash if available
-            if destination_file.hash:
-                import hashlib
-
-                try:
-                    with open(source_file.path, "rb") as f:
-                        source_hash = hashlib.md5(f.read()).hexdigest()
-
-                    if source_hash != destination_file.hash:
-                        return False, "Content differs (hash mismatch)"
-                except OSError:
-                    # Can't read file - fall back to size match
-                    pass
-
-            # Files match (same size, and hash if available)
             return True, "Files are identical (same size and hash)"
+
+        if destination_file.mtime is None:
+            return (
+                False,
+                "Cannot verify content: destination has neither hash nor mtime",
+            )
+        if abs(source_file.mtime - destination_file.mtime) < 2:
+            return True, "Files are identical (same size and mtime)"
+        return False, "Different modification times"
 
     def _compare_single_file(
         self,
@@ -431,23 +418,15 @@ class FileComparator:
     def _files_match_by_hash(
         self, source_file: SourceFile, destination_file: DestinationFile
     ) -> bool:
-        """Check if source and destination files match by hash.
-
-        Returns True if hashes match, False otherwise.
-        """
+        """Check if source and destination content hashes match."""
         if not destination_file.hash:
-            return True  # Can't verify, assume match
-
-        import hashlib
-
+            return False
         try:
-            with open(source_file.path, "rb") as f:
-                source_hash = hashlib.md5(f.read()).hexdigest()
-            return source_hash == destination_file.hash
+            return _compute_md5(source_file.path) == destination_file.hash
         except OSError:
-            return True  # Can't read, assume match
+            return False
 
-    def _compare_existing_files(  # noqa: C901
+    def _compare_existing_files(
         self, path: str, source_file: SourceFile, destination_file: DestinationFile
     ) -> SyncDecision:
         """Compare files that exist in both locations.
@@ -459,7 +438,9 @@ class FileComparator:
         4. If hash not available, fall back to mtime comparison
         """
         # Force upload: always upload source file regardless of comparison
-        if self.force_upload and self.sync_mode.allows_upload:
+        if (
+            self.force_upload or path in self.force_upload_paths
+        ) and self.sync_mode.allows_upload:
             return SyncDecision(
                 action=SyncAction.UPLOAD,
                 reason="Force upload: bypassing comparison",
@@ -478,77 +459,11 @@ class FileComparator:
                 relative_path=path,
             )
 
-        # Handle initial sync preferences for files that exist on both sides
-        if (
-            self.sync_mode == SyncMode.TWO_WAY
-            and self.is_initial_sync
-            and self.initial_sync_preference
-        ):
-            from .modes import InitialSyncPreference
-
-            # For DESTINATION_WINS, always download destination version when
-            # files differ
-            if self.initial_sync_preference == InitialSyncPreference.DESTINATION_WINS:
-                # Only download if files are actually different
-                if source_file.size != destination_file.size:
-                    return SyncDecision(
-                        action=SyncAction.DOWNLOAD,
-                        reason=(
-                            "Initial sync (DESTINATION_WINS): "
-                            "downloading destination version"
-                        ),
-                        source_file=source_file,
-                        destination_file=destination_file,
-                        relative_path=path,
-                    )
-                # Even if sizes match, check hash
-                elif destination_file.hash:
-                    import hashlib
-
-                    try:
-                        with open(source_file.path, "rb") as f:
-                            source_hash = hashlib.md5(f.read()).hexdigest()
-                        if source_hash != destination_file.hash:
-                            return SyncDecision(
-                                action=SyncAction.DOWNLOAD,
-                                reason=(
-                                    "Initial sync (DESTINATION_WINS): content differs"
-                                ),
-                                source_file=source_file,
-                                destination_file=destination_file,
-                                relative_path=path,
-                            )
-                    except OSError:
-                        pass
-            # For SOURCE_WINS, always upload source version when files differ
-            elif self.initial_sync_preference == InitialSyncPreference.SOURCE_WINS:
-                # Only upload if files are actually different
-                if source_file.size != destination_file.size:
-                    return SyncDecision(
-                        action=SyncAction.UPLOAD,
-                        reason="Initial sync (SOURCE_WINS): uploading source version",
-                        source_file=source_file,
-                        destination_file=destination_file,
-                        relative_path=path,
-                    )
-                # Even if sizes match, check hash
-                elif destination_file.hash:
-                    import hashlib
-
-                    try:
-                        with open(source_file.path, "rb") as f:
-                            source_hash = hashlib.md5(f.read()).hexdigest()
-                        if source_hash != destination_file.hash:
-                            return SyncDecision(
-                                action=SyncAction.UPLOAD,
-                                reason="Initial sync (SOURCE_WINS): content differs",
-                                source_file=source_file,
-                                destination_file=destination_file,
-                                relative_path=path,
-                            )
-                    except OSError:
-                        pass
-            # For MERGE, use normal comparison logic (fall through)
+        initial_sync_decision = self._check_initial_sync_preference(
+            path, source_file, destination_file
+        )
+        if initial_sync_decision is not None:
+            return initial_sync_decision
 
         # PHASE 1: Use comparison mode to check if files match
         # The comparison mode (SIZE_ONLY, HASH_ONLY, etc.) determines WHAT to compare

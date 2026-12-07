@@ -3,7 +3,7 @@ requires = ["setuptools>=45", "wheel", "setuptools_scm[toml]>=6.2"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["syncengine"]
+packages = ["syncengine", "syncengine.strategies"]
 
 [project]
 name = "syncengine"
@@ -34,7 +34,17 @@ classifiers=[
 dynamic=["version"]
 [project.optional-dependencies]
 dev = [
-    "pytest>=7.0.0",
+    "coverage[toml]==7.6.12",
+    "mypy==1.15.0",
+    "pytest==8.3.5",
+    "pytest-cov==6.0.0",
+    "ruff==0.6.8",
+    "tox==4.24.2",
+]
+docs = [
+    "pillow==10.4.0",
+    "sphinx==7.4.7",
+    "sphinx-rtd-theme==2.0.0",
 ]
 
 
@@ -43,15 +53,26 @@ write_to = "syncengine/_version.py"
 
 [tool.tox]
 legacy_tox_ini = """
-
 [testenv]
-deps =
-    pytest
-    pytest-cov[all]
+extras = dev,docs
 commands =
-    pytest
+    python -m pytest -W error::DeprecationWarning --cov=syncengine --cov-report=term-missing
+    python -m pytest -q --doctest-modules syncengine
+    sphinx-build -W -b doctest docs docs/_build/doctest
+    ruff check .
+    ruff format --check .
+    mypy syncengine
 """
 
+[tool.pytest.ini_options]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.run]
+branch = true
+source = ["syncengine"]
+
+[tool.coverage.report]
+show_missing = true
 [tool.mypy]
 python_version = "3.9"
 warn_return_any = true

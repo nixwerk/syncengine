@@ -9,8 +9,6 @@ from .modes import SyncMode
 class SyncConfigError(Exception):
     """Error loading or validating sync configuration."""
 
-    pass
-
 
 def load_sync_pairs_from_json(json_path: Path) -> list[dict[str, Any]]:
     """Load and validate sync pairs from a JSON file.
@@ -34,10 +32,10 @@ def load_sync_pairs_from_json(json_path: Path) -> list[dict[str, Any]]:
     Raises:
         SyncConfigError: If file is invalid or contains errors
 
-    Examples:
-        >>> pairs = load_sync_pairs_from_json(Path("sync_config.json"))
-        >>> for pair in pairs:
-        ...     print(f"{pair['local']} -> {pair['remote']}")
+    Example (illustrative; the JSON file must exist and contain valid pairs):
+        pairs = load_sync_pairs_from_json(Path("sync_config.json"))
+        for pair in pairs:
+            print(f"{pair['local']} -> {pair['remote']}")
     """
     import json
 

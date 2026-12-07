@@ -24,11 +24,10 @@ class Semaphore:
         max_permits: Maximum number of concurrent operations allowed
         available: Current number of available permits
 
-    Examples:
-        >>> semaphore = Semaphore(10)  # Allow 10 concurrent transfers
+    Example:
+        >>> semaphore = Semaphore(10)
         >>> with semaphore:
-        ...     # Only 10 operations can run concurrently
-        ...     upload_file(file)
+        ...     pass
     """
 
     def __init__(self, max_permits: int = 10):
@@ -87,10 +86,10 @@ class Semaphore:
         Yields:
             None
 
-        Examples:
+        Example:
             >>> semaphore = Semaphore(5)
             >>> with semaphore():
-            ...     do_work()
+            ...     pass
         """
         self.acquire()
         try:
@@ -119,10 +118,9 @@ class AsyncSemaphore:
     This wraps asyncio.Semaphore with additional tracking and a
     similar interface to the sync Semaphore class.
 
-    Examples:
-        >>> semaphore = AsyncSemaphore(10)
-        >>> async with semaphore:
-        ...     await upload_file(file)
+    Example (illustrative, because async context managers cannot run in doctest):
+        async with semaphore:
+            await upload_file(file)
     """
 
     def __init__(self, max_permits: int = 10):
@@ -329,10 +327,10 @@ class SyncPauseController:
         Returns:
             True if sync should continue, False if cancelled
 
-        Examples:
-            >>> if not controller.wait_if_paused():
-            ...     return  # Sync was cancelled
-            >>> # Continue with operation
+        Example:
+            >>> controller = SyncPauseController()
+            >>> controller.wait_if_paused()
+            True
         """
         if self._removed:
             return False

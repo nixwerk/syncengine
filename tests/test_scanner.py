@@ -1,6 +1,7 @@
 """Tests for scanner module."""
 
 import os
+from datetime import datetime, timezone
 
 import pytest
 
@@ -167,6 +168,18 @@ class TestDestinationFile:
         assert mtime is not None
         assert mtime > 0
 
+    def test_destination_file_naive_timestamp_is_interpreted_as_utc(self):
+        entry = FileEntry(
+            id=1,
+            type="file",
+            name="test.txt",
+            updated_at="2024-01-01T12:30:00",
+        )
+        dest = DestinationFile(entry=entry, relative_path="test.txt")
+        expected = datetime(2024, 1, 1, 12, 30, tzinfo=timezone.utc).timestamp()
+
+        assert dest.mtime == pytest.approx(expected)
+
     def test_destination_file_mtime_no_updated_at(self):
         """Test DestinationFile mtime when updated_at is None."""
         entry = FileEntry(
@@ -194,55 +207,45 @@ class TestDestinationFile:
         # Should return None for invalid timestamp
         assert dest.mtime is None
 
-    def test_get_download_identifier_returns_hash(self):
-        """Test get_download_identifier returns hash by default."""
+    def test_legacy_download_identifier_falls_back_to_hash(self):
         entry = FileEntry(
             id=112450,
             type="file",
             name="test.bin",
             file_size=1024,
-            hash="MTEyNDUwfHBhZA",  # Base64-encoded identifier
+            hash="MTEyNDUwfHBhZA",
             updated_at="2024-01-01T00:00:00Z",
         )
-
         dest = DestinationFile(entry=entry, relative_path="test.bin")
 
-        # Should return hash, not id
+        assert dest.hash == "MTEyNDUwfHBhZA"
         assert dest.get_download_identifier() == "MTEyNDUwfHBhZA"
-        assert dest.get_download_identifier() != "112450"
         assert dest.get_download_identifier() != str(dest.id)
 
-    def test_get_download_identifier_with_different_hash_formats(self):
-        """Test get_download_identifier with various hash formats."""
-        # Test with MD5 hash format
-        entry_md5 = FileEntry(
-            id=1,
-            type="file",
-            name="file1.txt",
-            hash="5d41402abc4b2a76b9719d911017c592",  # MD5 hash
-        )
-        dest_md5 = DestinationFile(entry=entry_md5, relative_path="file1.txt")
-        assert dest_md5.get_download_identifier() == "5d41402abc4b2a76b9719d911017c592"
-
-        # Test with opaque identifier (Google Drive style)
-        entry_opaque = FileEntry(
+    def test_download_identifier_is_separate_from_content_hash(self):
+        entry = FileEntry(
             id=2,
             type="file",
-            name="file2.txt",
-            hash="1A2B3C4D5E6F7G8H",  # Opaque file ID
+            name="file.txt",
+            hash="content-hash",
+            download_id="opaque-download-id",
         )
-        dest_opaque = DestinationFile(entry=entry_opaque, relative_path="file2.txt")
-        assert dest_opaque.get_download_identifier() == "1A2B3C4D5E6F7G8H"
+        destination = DestinationFile(entry=entry, relative_path="file.txt")
 
-        # Test with empty hash
-        entry_empty = FileEntry(
+        assert destination.hash == "content-hash"
+        assert destination.get_download_identifier() == "opaque-download-id"
+
+    def test_download_identifier_requires_new_or_legacy_identifier(self):
+        entry = FileEntry(
             id=3,
             type="file",
-            name="file3.txt",
-            hash="",  # Empty hash
+            name="file.txt",
+            hash="",
         )
-        dest_empty = DestinationFile(entry=entry_empty, relative_path="file3.txt")
-        assert dest_empty.get_download_identifier() == ""
+        destination = DestinationFile(entry=entry, relative_path="file.txt")
+
+        with pytest.raises(ValueError, match="no download identifier"):
+            destination.get_download_identifier()
 
 
 class TestDirectoryScanner:
@@ -281,6 +284,51 @@ class TestDirectoryScanner:
 
         # Should still return readable files
         assert isinstance(files, list)
+
+    @pytest.mark.parametrize("error_type", [PermissionError, FileNotFoundError])
+    def test_scan_source_with_health_records_file_stat_errors(
+        self, tmp_path, monkeypatch, error_type
+    ):
+        scanner = DirectoryScanner()
+        unreadable = tmp_path / "unreadable.txt"
+        unreadable.write_text("partial")
+        readable = tmp_path / "readable.txt"
+        readable.write_text("visible")
+        real_stat = os.stat
+
+        def fail_unreadable(path, *args, **kwargs):
+            if str(path) == str(unreadable):
+                raise error_type(13, "scan failed", str(path))
+            return real_stat(path, *args, **kwargs)
+
+        monkeypatch.setattr("syncengine.scanner.os.stat", fail_unreadable)
+        result = scanner.scan_source_with_health(tmp_path)
+
+        assert result.complete is False
+        assert [file.relative_path for file in result.files] == ["readable.txt"]
+        assert result.issues[0].path == unreadable
+
+    def test_scan_source_with_health_records_unreadable_directory(
+        self, tmp_path, monkeypatch
+    ):
+        scanner = DirectoryScanner()
+        blocked_dir = tmp_path / "blocked"
+        blocked_dir.mkdir()
+        (blocked_dir / "hidden.txt").write_text("hidden")
+        (tmp_path / "visible.txt").write_text("visible")
+        real_scandir = os.scandir
+
+        def fail_blocked(path):
+            if str(path) == str(blocked_dir):
+                raise PermissionError(13, "scan failed", str(path))
+            return real_scandir(path)
+
+        monkeypatch.setattr("syncengine.scanner.os.scandir", fail_blocked)
+        result = scanner.scan_source_with_health(tmp_path)
+
+        assert result.complete is False
+        assert [file.relative_path for file in result.files] == ["visible.txt"]
+        assert result.issues[0].path == blocked_dir
 
     def test_scan_source_single_level(self, tmp_path):
         """Test scan_source_single_level."""
@@ -348,10 +396,9 @@ class TestDirectoryScanner:
         assert isinstance(files, list)
         assert isinstance(subdirs, list)
 
-    def test_scan_source_recursive_method(self, tmp_path):
-        """Test _scan_source_recursive method directly."""
-        scanner = DirectoryScanner(use_ignore_files=True)
-        scanner._ignore_manager = scanner._init_ignore_manager(tmp_path)
+    def test_scan_source_recursive_fallback(self, tmp_path):
+        """Test the explicitly selected recursive scanner."""
+        scanner = DirectoryScanner(use_ignore_files=True, use_recursive_fallback=True)
 
         # Create nested structure
         (tmp_path / "file1.txt").write_text("content1")
@@ -359,16 +406,29 @@ class TestDirectoryScanner:
         subdir.mkdir()
         (subdir / "file2.txt").write_text("content2")
 
-        files = scanner._scan_source_recursive(tmp_path, tmp_path)
+        files = scanner.scan_source(tmp_path)
 
         file_paths = [f.relative_path for f in files]
         assert "file1.txt" in file_paths
         assert "subdir/file2.txt" in file_paths
 
+    def test_scan_source_selects_recursive_fallback(self, tmp_path, monkeypatch):
+        (tmp_path / "file.txt").write_text("content")
+        scanner = DirectoryScanner(use_recursive_fallback=True)
+        monkeypatch.setattr(
+            scanner,
+            "_scan_source_fast_with_health",
+            lambda *_: pytest.fail("fast scanner was selected"),
+        )
+
+        result = scanner.scan_source_with_health(tmp_path)
+
+        assert [file.relative_path for file in result.files] == ["file.txt"]
+        assert result.complete
+
     def test_scan_source_recursive_with_ignore_file(self, tmp_path):
         """Test recursive scan with ignore files in subdirectories."""
-        scanner = DirectoryScanner(use_ignore_files=True)
-        scanner._ignore_manager = scanner._init_ignore_manager(tmp_path)
+        scanner = DirectoryScanner(use_ignore_files=True, use_recursive_fallback=True)
 
         # Create ignore file in subdirectory
         subdir = tmp_path / "subdir"
@@ -377,7 +437,7 @@ class TestDirectoryScanner:
         (subdir / "keep.txt").write_text("keep")
         (subdir / "ignore.tmp").write_text("ignore")
 
-        files = scanner._scan_source_recursive(tmp_path, tmp_path)
+        files = scanner.scan_source(tmp_path)
 
         file_paths = [f.relative_path for f in files]
         assert "subdir/keep.txt" in file_paths
@@ -385,8 +445,9 @@ class TestDirectoryScanner:
 
     def test_scan_source_recursive_with_ignored_directory(self, tmp_path):
         """Test recursive scan skips ignored directories."""
-        scanner = DirectoryScanner(ignore_patterns=["cache/*"])
-        scanner._ignore_manager = scanner._init_ignore_manager(tmp_path)
+        scanner = DirectoryScanner(
+            ignore_patterns=["cache/*"], use_recursive_fallback=True
+        )
 
         # Create cache directory
         cache_dir = tmp_path / "cache"
@@ -398,7 +459,7 @@ class TestDirectoryScanner:
         docs_dir.mkdir()
         (docs_dir / "readme.txt").write_text("readme")
 
-        files = scanner._scan_source_recursive(tmp_path, tmp_path)
+        files = scanner.scan_source(tmp_path)
 
         file_paths = [f.relative_path for f in files]
         # cache directory should be skipped
@@ -407,13 +468,12 @@ class TestDirectoryScanner:
 
     def test_scan_source_recursive_with_permission_error(self, tmp_path):
         """Test recursive scan handles permission errors."""
-        scanner = DirectoryScanner()
-        scanner._ignore_manager = scanner._init_ignore_manager(tmp_path)
+        scanner = DirectoryScanner(use_recursive_fallback=True)
 
         (tmp_path / "file.txt").write_text("content")
 
         # Should not raise
-        files = scanner._scan_source_recursive(tmp_path, tmp_path)
+        files = scanner.scan_source(tmp_path)
 
         assert isinstance(files, list)
 

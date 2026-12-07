@@ -259,15 +259,14 @@ class DestinationTree:
 
 @dataclass
 class SyncState:
-    """Represents the full state of a sync pair from a previous sync.
+    """Represent persisted state for a previously synchronized pair.
 
-    Stores complete tree structure for both source and destination, enabling:
-    - Deletion detection (file in previous state but not current)
-    - Rename detection (same file_id/id, different path)
-    - Change detection (same path, different size/mtime/hash)
-
-    This is version 2 of the state format, storing full metadata instead
-    of just file paths.
+    Version 2 writes canonical ``source_*`` and ``destination_*`` keys. Readers
+    also accept legacy ``local_path``, ``remote_path``, ``local_tree``,
+    ``remote_tree``, and ``local_file_hashes`` aliases, plus version 1
+    ``synced_files`` state. The paths-only ``synced_files`` field remains in v2
+    for callers of the legacy save API. ``source_file_hashes`` is caller-managed
+    persistence metadata; SyncEngine does not calculate or consume it.
     """
 
     source_path: str
@@ -283,7 +282,7 @@ class SyncState:
     """Full destination tree with path and ID indexes"""
 
     source_file_hashes: dict[str, str] = field(default_factory=dict)
-    """Path -> MD5 hash mapping for source files"""
+    """Caller-managed content hashes, persisted but not maintained by SyncEngine."""
 
     last_sync: Optional[str] = None
     """ISO timestamp of last successful sync"""
@@ -296,23 +295,15 @@ class SyncState:
     """Set of relative paths (legacy, for backward compatibility)"""
 
     def to_dict(self) -> dict[str, Any]:
-        """Convert state to dictionary for JSON serialization."""
+        """Serialize the canonical v2 state representation."""
         return {
             "version": self.version,
             "source_path": self.source_path,
             "destination_path": self.destination_path,
-            # Keep old keys for backward compatibility in JSON
-            "local_path": self.source_path,
-            "remote_path": self.destination_path,
             "source_tree": self.source_tree.to_dict(),
             "destination_tree": self.destination_tree.to_dict(),
-            # Keep old keys for backward compatibility in JSON
-            "local_tree": self.source_tree.to_dict(),
-            "remote_tree": self.destination_tree.to_dict(),
             "source_file_hashes": self.source_file_hashes,
-            "local_file_hashes": self.source_file_hashes,
             "last_sync": self.last_sync,
-            # Include legacy synced_files for compatibility
             "synced_files": sorted(self.synced_files),
         }
 
@@ -508,7 +499,7 @@ class SyncStateManager:
             synced_files: Set of relative paths (legacy, optional)
             source_tree: Full source tree state
             destination_tree: Full destination tree state
-            source_file_hashes: MD5 hashes of source files
+            source_file_hashes: Caller-managed content hashes persisted with state
             storage_id: Optional storage ID to differentiate between storages
         """
         state = SyncState(
@@ -566,7 +557,7 @@ class SyncStateManager:
             destination_path: Destination path
             source_tree: Full source tree state
             destination_tree: Full destination tree state
-            source_file_hashes: MD5 hashes of source files
+            source_file_hashes: Caller-managed content hashes persisted with state
             storage_id: Optional storage ID to differentiate between storages
         """
         # Also compute synced_files for backward compatibility

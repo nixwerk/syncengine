@@ -34,6 +34,12 @@ class TestIgnoreRule:
         assert rule.matches("important.log")
         # The actual negation logic is in the manager, rule just matches
 
+    def test_backslash_does_not_escape_special_pattern_characters(self):
+        """Backslashes do not escape Git-special patterns in this subset."""
+        rule = IgnoreRule(pattern=r"\#literal")
+
+        assert not rule.matches("#literal")
+
     def test_anchored_pattern(self):
         """Test anchored pattern (/)."""
         rule = IgnoreRule(pattern="/logs")
@@ -577,7 +583,7 @@ class TestMalformedPatterns:
 
         paths = [f.relative_path for f in files]
         assert "test.txt" in paths
-        # Parentheses should be treated literally in gitignore patterns
+        # Parentheses should be treated literally in the supported ignore-pattern subset
         assert "test(1).txt" not in paths
 
     def test_multiple_consecutive_slashes(self, tmp_path: Path):

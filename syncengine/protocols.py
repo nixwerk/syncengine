@@ -10,27 +10,97 @@ needing to explicitly inherit from these protocols.
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional, Protocol, runtime_checkable
+
+
+class StorageError(Exception):
+    """Base class for failures translated by storage adapters."""
+
+
+class StorageNotFoundError(StorageError):
+    """Storage entry or path was not found."""
+
+
+class StorageConflictError(StorageError):
+    """Storage operation conflicts with the current remote state."""
+
+
+class StorageTransientError(StorageError):
+    """Temporary storage failure that may succeed when retried."""
+
+
+class StorageRateLimitError(StorageTransientError):
+    """Rate-limit failure with an optional server-provided retry delay."""
+
+    def __init__(self, message: str = "", *, retry_after: Optional[float] = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class StorageCapabilities:
+    """Storage capabilities with content hashes distinct from download IDs.
+
+    ``content_hash_algorithm`` names the algorithm used by ``hash`` when content
+    hashes are available. A missing per-entry hash remains possible even when
+    ``content_hash`` is true.
+    """
+
+    content_hash: bool = True
+    content_hash_algorithm: Optional[str] = "md5"
+    modification_time: bool = True
+    stable_entry_id: bool = True
+    move: bool = True
+
+
+LEGACY_STORAGE_CAPABILITIES = StorageCapabilities()
+
+
+@runtime_checkable
+class StorageCapabilitiesProvider(Protocol):
+    """Optional protocol for adapters that publish storage capabilities."""
+
+    @property
+    def capabilities(self) -> StorageCapabilities: ...
+
+
+def get_storage_capabilities(client: object) -> StorageCapabilities:
+    """Return adapter capabilities, preserving legacy protocol assumptions."""
+    capabilities = getattr(client, "capabilities", None)
+    if isinstance(capabilities, StorageCapabilities):
+        return capabilities
+    return LEGACY_STORAGE_CAPABILITIES
+
+
+@runtime_checkable
+class DownloadIdentifierProtocol(Protocol):
+    """Optional entry protocol for adapters with opaque download identifiers."""
+
+    @property
+    def download_id(self) -> Optional[str]: ...
 
 
 @runtime_checkable
 class FileEntryProtocol(Protocol):
     """Protocol for destination file entries from any storage service.
 
-    This defines the minimum attributes required for a file entry
-    to be used with syncengine.
+    This defines the minimum attributes required for a file entry to be used
+    with syncengine. ``hash`` is content metadata, not a remote object address.
+    Adapters with a separate opaque download address may implement
+    :class:`DownloadIdentifierProtocol`. For compatibility, entries without a
+    ``download_id`` continue to use a non-empty legacy ``hash`` as the download
+    identifier.
 
     Attributes:
-        id: Unique stable identifier for the file entry (persists across
-            renames). Used for file operations like download, delete, and rename.
-        type: Entry type - "file" or "folder"
-        file_size: Size in bytes (0 for folders)
-        hash: Content hash (e.g., MD5) for content comparison (optional).
-            Can be empty string if content hashing is unavailable or expensive.
-            NOT used for file identification - use id for that.
-        name: File or folder name
-        updated_at: ISO timestamp of last modification (optional)
+        id: Stable entry identifier used for storage operations such as delete,
+            rename, and move.
+        type: Entry type, either ``"file"`` or ``"folder"``.
+        file_size: Size in bytes, zero for folders.
+        hash: Optional content hash, or an empty string when unavailable.
+        name: File or folder name.
+        updated_at: ISO timestamp of last modification, when available.
     """
 
     @property
@@ -68,8 +138,12 @@ class FileEntryProtocol(Protocol):
 class StorageClientProtocol(Protocol):
     """Protocol for storage service API clients.
 
-    Any storage client that implements these methods can be used
-    with syncengine for file synchronization.
+    Any storage client that implements these methods can be used with syncengine
+    for file synchronization. Adapters may optionally publish a
+    ``capabilities: StorageCapabilities`` attribute. If absent, ``SyncEngine``
+    assumes the legacy capabilities represented by
+    ``LEGACY_STORAGE_CAPABILITIES``. Adapters should translate native failures
+    into the typed ``StorageError`` subclasses defined in this module.
     """
 
     def upload_file(
@@ -107,14 +181,11 @@ class StorageClientProtocol(Protocol):
         """Download a file from destination storage.
 
         Args:
-            file_id: File identifier for download operations. This should be
-                the content-based identifier obtained from
-                DestinationFile.get_download_identifier(), which typically
-                returns FileEntry.hash. The hash field contains the identifier
-                used by the storage API's download endpoint (e.g., content
-                hash, opaque ID string, or other unique identifier). This is
-                NOT the integer database ID from FileEntry.id - that is an
-                internal identifier not meant for external API operations.
+            file_id: Download address returned by
+                DestinationFile.get_download_identifier(). Modern entries provide
+                an opaque ``download_id``; legacy entries may fall back to a
+                non-empty content hash. This fallback can reuse ``hash``.
+                The download address is not the stable integer ``FileEntry.id``.
             output_path: Source path where file should be saved
             progress_callback: Callback for download progress
                 (bytes_downloaded, total)
@@ -343,10 +414,9 @@ class SpinnerFactoryProtocol(Protocol):
         Yields:
             SpinnerContext that can be updated
 
-        Examples:
-            >>> with factory.create_spinner("Loading...") as spinner:
-            ...     # Do work
-            ...     spinner.update("Still loading...")
+        Example (illustrative; the application supplies the factory):
+            with factory.create_spinner("Loading...") as spinner:
+                spinner.update("Still loading...")
         """
         ...
 
@@ -399,7 +469,6 @@ class NullSpinnerContext:
 
     def update(self, description: str) -> None:
         """Update description (no-op)."""
-        pass
 
     def __enter__(self) -> "NullSpinnerContext":
         """Enter context manager."""
@@ -407,7 +476,6 @@ class NullSpinnerContext:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Exit context manager."""
-        pass
 
 
 class NullSpinnerFactory:
@@ -501,12 +569,11 @@ class ProgressBarFactoryProtocol(Protocol):
         Yields:
             ProgressBarContext that can have tasks added and updated
 
-        Examples:
-            >>> with factory.create_progress_bar() as progress:
-            ...     task = progress.add_task("Processing...", total=100)
-            ...     for i in range(100):
-            ...         # Do work
-            ...         progress.update(task, advance=1)
+        Example (illustrative; the application supplies the factory):
+            with factory.create_progress_bar() as progress:
+                task = progress.add_task("Processing...", total=100)
+                for _ in range(100):
+                    progress.update(task, advance=1)
         """
         ...
 
@@ -522,7 +589,6 @@ class NullProgressBarContext:
         self, task_id: Any, advance: int = 0, description: Optional[str] = None
     ) -> None:
         """Update progress (no-op)."""
-        pass
 
     def __enter__(self) -> "NullProgressBarContext":
         """Enter context manager."""
@@ -530,7 +596,6 @@ class NullProgressBarContext:
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
         """Exit context manager."""
-        pass
 
 
 class NullProgressBarFactory:

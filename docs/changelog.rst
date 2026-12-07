@@ -168,18 +168,23 @@ For encrypted storage or when hash is unavailable:
        comparison_mode=ComparisonMode.SIZE_ONLY
    )
 
-   # Use SOURCE_TO_DESTINATION for initial upload to avoid conflicts
-   engine = SyncEngine(mode=SyncMode.SOURCE_TO_DESTINATION)
-   stats = engine.sync_pair(pair, config=config)
+   # Configure shared behavior on the engine and select the mode on the pair.
+   from pathlib import Path
+   from syncengine import SyncEngine, SyncMode, SyncPair
 
-   # Files with same size are considered identical
-   # Subsequent syncs won't re-upload unchanged files
-
-**Old API (still works):**
-
-.. code-block:: python
-
+   engine = SyncEngine(
+       client=storage_client,
+       entries_manager_factory=entries_manager_factory,
+       config=config,
+   )
+   pair = SyncPair(
+       source=Path("/local/source"),
+       destination="vault",
+       sync_mode=SyncMode.SOURCE_TO_DESTINATION,
+   )
    stats = engine.sync_pair(pair)
+
+Files with the same size are considered identical in ``SIZE_ONLY`` mode.
 
 **New API with progress tracking:**
 
@@ -245,10 +250,10 @@ For encrypted storage or when hash is unavailable:
            print(f"  Progress: {info.current_file_bytes}/{info.current_file_total} bytes")
 
    tracker = SyncProgressTracker(callback=progress_callback)
-   engine.download_folder(
-       destination_path="folder_path",
-       local_path=Path("/local/download"),
-       sync_progress_tracker=tracker  # NEW: Track download progress
+   stats = engine.download_folder(
+       remote_entry,
+       Path("/local/download"),
+       sync_progress_tracker=tracker,
    )
 
 Documentation
@@ -290,7 +295,7 @@ Initial Features
 * Intelligent change detection via timestamps and sizes
 * Flexible conflict resolution strategies
 * Persistent state management across sync sessions
-* Pattern-based filtering with gitignore-style ignore patterns
+* Pattern-based filtering with a gitignore-like subset of ignore patterns
 * Protocol-agnostic design for any storage backend
 * Parallel uploads/downloads with configurable concurrency
 * Pause/resume/cancel support

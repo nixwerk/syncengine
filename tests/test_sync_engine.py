@@ -1,25 +1,39 @@
 """Tests for the sync engine."""
 
+import hashlib
 import tempfile
 import time
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
 from syncengine.comparator import SyncAction, SyncDecision
 from syncengine.concurrency import ConcurrencyLimits, SyncPauseController
 from syncengine.engine import SyncEngine
-from syncengine.models import FileEntry
+from syncengine.models import FileEntry, SyncConfig
 from syncengine.modes import SyncMode
 from syncengine.pair import SyncPair
 from syncengine.protocols import (
     FileEntriesManagerProtocol,
     OutputHandlerProtocol,
+    SpinnerFactoryProtocol,
+    StorageCapabilities,
     StorageClientProtocol,
+    StorageConflictError,
+    StorageError,
+    StorageNotFoundError,
+    StorageRateLimitError,
+    StorageTransientError,
 )
-from syncengine.scanner import DestinationFile, SourceFile
-from syncengine.state import SyncStateManager
+from syncengine.scanner import (
+    DestinationFile,
+    DirectoryScanner,
+    ScanIssue,
+    ScanResult,
+    SourceFile,
+)
+from syncengine.state import SyncState, SyncStateManager
 
 
 # Shared fixture for mock entries manager factory
@@ -144,6 +158,273 @@ class TestSyncEngine:
 
         assert stats["uploads"] == 2
         assert stats["downloads"] == 0
+
+    @pytest.mark.parametrize(
+        "mode", [SyncMode.SOURCE_TO_DESTINATION, SyncMode.SOURCE_BACKUP]
+    )
+    def test_sync_pair_files_to_skip_in_incremental_modes(
+        self, sync_engine, temp_dir, mode
+    ):
+        (temp_dir / "skip.txt").write_text("content")
+        pair = SyncPair(source=temp_dir, destination="/", sync_mode=mode)
+
+        stats = sync_engine.sync_pair(pair, dry_run=True, files_to_skip={"skip.txt"})
+
+        assert stats["uploads"] == 0
+        assert stats["skips"] == 1
+
+    @pytest.mark.parametrize(
+        "mode", [SyncMode.SOURCE_TO_DESTINATION, SyncMode.SOURCE_BACKUP]
+    )
+    def test_sync_pair_file_renames_in_incremental_modes(
+        self, sync_engine, temp_dir, mode
+    ):
+        (temp_dir / "original.txt").write_text("content")
+        pair = SyncPair(source=temp_dir, destination="/", sync_mode=mode)
+        with patch.object(
+            sync_engine,
+            "_execute_batch_decisions_incremental",
+            return_value={"uploads": 1, "errors": 0},
+        ) as execute:
+            stats = sync_engine.sync_pair(
+                pair, file_renames={"original.txt": "renamed.txt"}
+            )
+
+        decisions = execute.call_args.kwargs["batch_decisions"]
+        assert decisions[0].relative_path == "renamed.txt"
+        assert stats["uploads"] == 1
+
+    @pytest.mark.parametrize(
+        "mode",
+        [
+            SyncMode.TWO_WAY,
+            SyncMode.DESTINATION_TO_SOURCE,
+            SyncMode.DESTINATION_BACKUP,
+        ],
+    )
+    @pytest.mark.parametrize("option", ["files_to_skip", "file_renames"])
+    def test_sync_pair_rejects_unsupported_file_options(
+        self, sync_engine, temp_dir, mode, option
+    ):
+        pair = SyncPair(source=temp_dir, destination="/", sync_mode=mode)
+        option_value = (
+            {"skip.txt"} if option == "files_to_skip" else {"old.txt": "new.txt"}
+        )
+
+        with pytest.raises(ValueError, match=f"{option} is not supported"):
+            sync_engine.sync_pair(pair, dry_run=True, **{option: option_value})
+
+    def test_sync_pair_reports_failed_uploads_in_statistics(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        (temp_dir / "failed.txt").write_text("content")
+        mock_entries_manager_factory.manager.get_all_recursive.return_value = []
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+        with (
+            patch.object(
+                sync_engine.operations,
+                "upload_file",
+                side_effect=RuntimeError("upload failed"),
+            ),
+            patch.object(sync_engine.state_manager, "save_state"),
+        ):
+            stats = sync_engine.sync_pair(pair, use_streaming=False)
+
+        assert stats["uploads"] == 0
+        assert stats["errors"] == 1
+
+    def test_incomplete_local_scan_does_not_delete_synced_remote_file(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        local_path = temp_dir / "unreadable.txt"
+        local_path.write_text("local content")
+        remote_entry = FileEntry(
+            id=1,
+            name="unreadable.txt",
+            type="file",
+            file_size=len("local content"),
+        )
+        mock_entries_manager_factory.manager.get_all_recursive.return_value = [
+            (remote_entry, "unreadable.txt")
+        ]
+        state = SyncState(
+            source_path=str(temp_dir),
+            destination_path="/remote",
+            synced_files={"unreadable.txt"},
+        )
+        scanner = DirectoryScanner()
+        incomplete_scan = ScanResult(
+            files=[],
+            issues=[ScanIssue(local_path, PermissionError("permission denied"))],
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with (
+            patch.object(sync_engine.state_manager, "load_state", return_value=state),
+            patch.object(sync_engine.state_manager, "save_state") as save_state,
+            patch.object(
+                scanner, "scan_source_with_health", return_value=incomplete_scan
+            ),
+            patch.object(sync_engine, "_create_scanner", return_value=scanner),
+        ):
+            stats = sync_engine.sync_pair(pair, use_streaming=False)
+
+        assert stats["deletes_remote"] == 0
+        assert stats["skips"] == 1
+        save_state.assert_not_called()
+
+    def test_incomplete_remote_scan_does_not_delete_synced_local_file(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        local_path = temp_dir / "unreadable.txt"
+        local_path.write_text("local content")
+        state = SyncState(
+            source_path=str(temp_dir),
+            destination_path="/remote",
+            synced_files={"unreadable.txt"},
+        )
+        mock_entries_manager_factory.manager.get_all_recursive.side_effect = (
+            RuntimeError("listing failed")
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with (
+            patch.object(sync_engine.state_manager, "load_state", return_value=state),
+            patch.object(sync_engine.state_manager, "save_state") as save_state,
+        ):
+            stats = sync_engine.sync_pair(pair, use_streaming=False)
+
+        assert stats["deletes_local"] == 0
+        assert stats["skips"] == 1
+        assert local_path.exists()
+        save_state.assert_not_called()
+
+    def test_streaming_sync_does_not_delete_when_local_scan_is_incomplete(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        remote_entry = FileEntry(
+            id=1,
+            name="unreadable.txt",
+            type="file",
+            file_size=4,
+        )
+        mock_entries_manager_factory.manager.find_folder_by_name.return_value = Mock(
+            id=42
+        )
+        mock_entries_manager_factory.manager.iter_all_recursive.return_value = [
+            [(remote_entry, "unreadable.txt")]
+        ]
+        state = SyncState(
+            source_path=str(temp_dir),
+            destination_path="/remote",
+            synced_files={"unreadable.txt"},
+        )
+        incomplete_scan = ScanResult(
+            files=[],
+            issues=[
+                ScanIssue(
+                    temp_dir / "unreadable.txt", PermissionError("permission denied")
+                )
+            ],
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with (
+            patch.object(sync_engine.state_manager, "load_state", return_value=state),
+            patch.object(sync_engine.state_manager, "save_state") as save_state,
+            patch.object(
+                sync_engine,
+                "_scan_local_files_streaming",
+                return_value=incomplete_scan,
+            ),
+        ):
+            stats = sync_engine.sync_pair(pair, use_streaming=True)
+
+        assert stats["deletes_remote"] == 0
+        assert stats["skips"] == 1
+        save_state.assert_not_called()
+
+    def test_incremental_sync_does_not_delete_when_local_scan_is_incomplete(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        remote_entry = FileEntry(
+            id=1,
+            name="unreadable.txt",
+            type="file",
+            file_size=4,
+        )
+        mock_entries_manager_factory.manager.get_all_recursive.return_value = [
+            (remote_entry, "unreadable.txt")
+        ]
+        scanner = DirectoryScanner()
+        incomplete_scan = ScanResult(
+            files=[],
+            issues=[
+                ScanIssue(
+                    temp_dir / "unreadable.txt", PermissionError("permission denied")
+                )
+            ],
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/",
+            sync_mode=SyncMode.SOURCE_TO_DESTINATION,
+        )
+
+        with patch.object(sync_engine, "_create_scanner", return_value=scanner):
+            with patch.object(
+                scanner,
+                "scan_source_single_level_with_health",
+                return_value=(incomplete_scan, []),
+            ):
+                stats = sync_engine.sync_pair(pair)
+
+        assert stats["deletes_remote"] == 0
+        assert stats["skips"] == 1
+
+    def test_incremental_sync_does_not_delete_from_partial_remote_listing(
+        self, sync_engine, temp_dir, mock_entries_manager_factory
+    ):
+        remote_entry = FileEntry(
+            id=1,
+            name="orphan.txt",
+            type="file",
+            file_size=4,
+        )
+
+        def partial_listing(**kwargs):
+            yield remote_entry, "orphan.txt"
+            raise RuntimeError("listing failed")
+
+        mock_entries_manager_factory.manager.get_all_recursive.side_effect = (
+            partial_listing
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/",
+            sync_mode=SyncMode.SOURCE_TO_DESTINATION,
+        )
+
+        stats = sync_engine.sync_pair(pair)
+
+        assert stats["deletes_remote"] == 0
+        assert stats["skips"] == 1
 
     def test_sync_pair_cloud_to_local_download(
         self, sync_engine, temp_dir, mock_entries_manager_factory
@@ -709,6 +990,67 @@ class TestSyncEngineWithCustomDependencies:
         """Create a mock cloud client."""
         return Mock(spec=StorageClientProtocol)
 
+    def test_config_wires_custom_trash_and_app_state_directory(
+        self, mock_client, mock_entries_manager_factory, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "home"
+        monkeypatch.setattr(Path, "home", lambda: home)
+        config = SyncConfig(local_trash_dir_name=".custom-trash", app_name="custom-app")
+        engine = SyncEngine(mock_client, mock_entries_manager_factory, config=config)
+
+        assert engine.operations.local_trash_dir_name == ".custom-trash"
+        assert engine.state_manager.state_dir.parent == (
+            home / ".config" / "custom-app" / "sync_state"
+        )
+
+        file_path = tmp_path / "to-delete.txt"
+        file_path.write_text("content")
+        source_file = SourceFile.from_path(file_path, tmp_path)
+        engine.operations.delete_local(source_file, sync_root=tmp_path)
+
+        trashed_files = list((tmp_path / ".custom-trash").rglob("to-delete.txt"))
+        assert len(trashed_files) == 1
+
+    def test_explicit_state_directory_overrides_app_name(
+        self, mock_client, mock_entries_manager_factory, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "home"
+        monkeypatch.setattr(Path, "home", lambda: home)
+        config = SyncConfig(app_name="custom-app", state_dir_name="explicit-state")
+
+        engine = SyncEngine(mock_client, mock_entries_manager_factory, config=config)
+
+        assert engine.state_manager.state_dir.parent == (
+            home / ".config" / "explicit-state" / "sync_state"
+        )
+
+    def test_sync_pair_uses_custom_ignore_file_name(
+        self, mock_client, mock_entries_manager_factory, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "home"
+        monkeypatch.setattr(Path, "home", lambda: home)
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / ".customignore").write_text("ignored.txt\n")
+        (source / "ignored.txt").write_text("content")
+        output = Mock(spec=OutputHandlerProtocol)
+        output.quiet = True
+        engine = SyncEngine(
+            mock_client,
+            mock_entries_manager_factory,
+            output=output,
+            config=SyncConfig(ignore_file_name=".customignore"),
+        )
+        pair = SyncPair(
+            source=source,
+            destination="/remote",
+            sync_mode=SyncMode.SOURCE_TO_DESTINATION,
+        )
+
+        stats = engine.sync_pair(pair, dry_run=True)
+
+        assert stats["uploads"] == 0
+
     def test_init_with_custom_state_manager(
         self, mock_client, mock_entries_manager_factory
     ):
@@ -757,6 +1099,48 @@ class TestSyncEngineWithCustomDependencies:
         assert engine.state_manager is not None
         assert engine.pause_controller is not None
         assert engine.concurrency_limits is not None
+
+        assert engine.storage_capabilities == StorageCapabilities()
+
+    def test_adapter_capabilities_are_exposed_on_engine(
+        self, mock_client, mock_entries_manager_factory
+    ):
+        capabilities = StorageCapabilities(
+            content_hash=False, content_hash_algorithm=None
+        )
+        mock_client.capabilities = capabilities
+
+        engine = SyncEngine(mock_client, mock_entries_manager_factory)
+
+        assert engine.storage_capabilities is capabilities
+
+    def test_spinner_factory_wraps_remote_scan(
+        self, mock_client, mock_entries_manager_factory
+    ):
+        from contextlib import nullcontext
+
+        spinner_factory = Mock(spec=SpinnerFactoryProtocol)
+        spinner_factory.create_spinner.return_value = nullcontext(Mock())
+        manager = mock_entries_manager_factory.manager
+        manager.find_folder_by_name.return_value = None
+        manager.get_all_recursive.return_value = []
+        engine = SyncEngine(
+            mock_client,
+            mock_entries_manager_factory,
+            spinner_factory=spinner_factory,
+        )
+        pair = SyncPair(
+            source=Path("/tmp/source"),
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        result = engine._scan_remote_with_health(pair)
+
+        assert result.complete
+        spinner_factory.create_spinner.assert_called_once_with(
+            "Scanning remote files..."
+        )
 
 
 class TestSyncEngineHelperMethods:
@@ -983,6 +1367,31 @@ class TestSyncEngineExecuteDecision:
             mock_client, mock_entries_manager_factory, output=mock_output_quiet
         )
 
+    @pytest.fixture
+    def download_decision(self, temp_dir):
+        destination_file = DestinationFile(
+            entry=FileEntry(
+                id=1,
+                type="file",
+                name="test.txt",
+                download_id="remote-download-id",
+            ),
+            relative_path="test.txt",
+        )
+        decision = SyncDecision(
+            action=SyncAction.DOWNLOAD,
+            reason="Test download",
+            source_file=None,
+            destination_file=destination_file,
+            relative_path="test.txt",
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+        return decision, pair
+
     def test_execute_decision_cancelled(self, sync_engine, temp_dir):
         """Test _execute_single_decision returns early when cancelled."""
         sync_engine.cancel()
@@ -1062,6 +1471,125 @@ class TestSyncEngineExecuteDecision:
 
         # Should not raise
         sync_engine._execute_download(decision, pair, None)
+
+    @pytest.mark.parametrize(
+        "error, expected_delay",
+        [
+            (StorageTransientError("temporary failure"), None),
+            (StorageRateLimitError("rate limited", retry_after=2.5), 2.5),
+        ],
+    )
+    def test_execute_download_retries_typed_transient_errors(
+        self, sync_engine, download_decision, error, expected_delay
+    ):
+        from syncengine.constants import DEFAULT_RETRY_DELAY
+
+        decision, pair = download_decision
+        with (
+            patch.object(
+                sync_engine.operations, "download_file", side_effect=[error, None]
+            ) as download,
+            patch("syncengine.engine.time.sleep") as sleep,
+        ):
+            assert sync_engine._execute_download(decision, pair, None) is True
+
+        assert download.call_count == 2
+        sleep.assert_called_once_with(
+            DEFAULT_RETRY_DELAY if expected_delay is None else expected_delay
+        )
+
+    @pytest.mark.parametrize(
+        "error",
+        [
+            StorageNotFoundError("500 not found"),
+            StorageConflictError("503 conflict"),
+            StorageError("429 storage error"),
+            RuntimeError("504 provider error"),
+        ],
+    )
+    def test_execute_download_does_not_retry_non_transient_errors(
+        self, sync_engine, download_decision, error
+    ):
+        decision, pair = download_decision
+        with (
+            patch.object(
+                sync_engine.operations, "download_file", side_effect=error
+            ) as download,
+            pytest.raises(type(error)),
+        ):
+            sync_engine._execute_download(decision, pair, None)
+
+        download.assert_called_once()
+
+    def test_remote_delete_and_rename_ignore_typed_not_found(self, sync_engine):
+        destination_file = DestinationFile(
+            entry=FileEntry(id=1, type="file", name="test.txt"),
+            relative_path="test.txt",
+        )
+        delete_decision = SyncDecision(
+            action=SyncAction.DELETE_DESTINATION,
+            reason="Test delete",
+            source_file=None,
+            destination_file=destination_file,
+            relative_path="test.txt",
+        )
+        rename_decision = SyncDecision(
+            action=SyncAction.RENAME_DESTINATION,
+            reason="Test rename",
+            source_file=None,
+            destination_file=destination_file,
+            relative_path="renamed.txt",
+            old_path="test.txt",
+            new_path="renamed.txt",
+        )
+        pair = SyncPair(
+            source=Path("/tmp/source"),
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            sync_engine.operations, "delete_remote", side_effect=StorageNotFoundError()
+        ):
+            assert sync_engine._execute_delete_remote(delete_decision) is False
+        with patch.object(
+            sync_engine.operations, "rename_remote", side_effect=StorageNotFoundError()
+        ):
+            assert sync_engine._execute_rename_remote(rename_decision, pair) is False
+
+        with (
+            patch.object(
+                sync_engine.operations,
+                "delete_remote",
+                side_effect=RuntimeError("404 not found"),
+            ),
+            pytest.raises(RuntimeError),
+        ):
+            sync_engine._execute_delete_remote(delete_decision)
+
+    def test_download_cancellation_during_retry_is_recorded_as_cancelled(
+        self, sync_engine, download_decision
+    ):
+        from syncengine.results import OperationStatus
+
+        decision, pair = download_decision
+        with (
+            patch.object(
+                sync_engine.operations,
+                "download_file",
+                side_effect=StorageTransientError("temporary failure"),
+            ) as download,
+            patch(
+                "syncengine.engine.time.sleep",
+                side_effect=lambda delay: sync_engine.cancel(),
+            ),
+        ):
+            outcome = sync_engine._execute_single_decision(
+                decision, pair, 1024, 1024, None
+            )
+
+        assert download.call_count == 1
+        assert outcome.status == OperationStatus.CANCELLED
 
     def test_execute_delete_local_file_not_exists(self, sync_engine, temp_dir):
         """Test _execute_delete_local skips if file doesn't exist."""
@@ -1188,7 +1716,7 @@ class TestSyncEngineExecuteDecision:
         # Should not raise - logs and returns
         sync_engine._execute_rename_local(decision, pair)
 
-    def test_execute_rename_remote_no_remote_file(self, sync_engine):
+    def test_execute_rename_remote_no_remote_file(self, sync_engine, temp_dir):
         """Test _execute_rename_remote returns early if no remote_file."""
         decision = SyncDecision(
             action=SyncAction.RENAME_DESTINATION,
@@ -1199,10 +1727,13 @@ class TestSyncEngineExecuteDecision:
             new_path="new.txt",
         )
 
+        pair = SyncPair(
+            source=temp_dir, destination="/remote", sync_mode=SyncMode.TWO_WAY
+        )
         # Should not raise
-        sync_engine._execute_rename_remote(decision)
+        sync_engine._execute_rename_remote(decision, pair)
 
-    def test_execute_rename_remote_no_new_path(self, sync_engine):
+    def test_execute_rename_remote_no_new_path(self, sync_engine, temp_dir):
         """Test _execute_rename_remote returns early if no new_path."""
         mock_entry = Mock(spec=FileEntry)
         mock_entry.id = 123
@@ -1221,8 +1752,11 @@ class TestSyncEngineExecuteDecision:
             new_path=None,
         )
 
+        pair = SyncPair(
+            source=temp_dir, destination="/remote", sync_mode=SyncMode.TWO_WAY
+        )
         # Should not raise
-        sync_engine._execute_rename_remote(decision)
+        sync_engine._execute_rename_remote(decision, pair)
 
 
 class TestSyncEngineBatchExecution:
@@ -1312,6 +1846,36 @@ class TestSyncEngineBatchExecution:
         assert stats["skips"] == 1
         assert stats["conflicts"] == 1
 
+    def test_execute_batch_decisions_counts_failed_upload_as_error(
+        self, sync_engine, temp_dir
+    ):
+        source_path = temp_dir / "failed.txt"
+        source_path.write_text("content")
+        decision = SyncDecision(
+            action=SyncAction.UPLOAD,
+            reason="new file",
+            source_file=SourceFile.from_path(source_path, temp_dir),
+            destination_file=None,
+            relative_path="failed.txt",
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            sync_engine.operations,
+            "upload_file",
+            side_effect=RuntimeError("upload failed"),
+        ):
+            stats = sync_engine._execute_batch_decisions(
+                [decision], pair, 1024, 1024, None, max_workers=1
+            )
+
+        assert stats["uploads"] == 0
+        assert stats["errors"] == 1
+
     def test_execute_decision_with_stats_error(
         self, sync_engine, mock_entries_manager_factory, temp_dir
     ):
@@ -1356,6 +1920,7 @@ class TestSyncEngineBatchExecution:
             )
 
             assert stats["uploads"] == 0  # Not incremented due to error
+            assert stats["errors"] == 1
             output.error.assert_called_once()  # Error message shown
 
 
@@ -1646,7 +2211,7 @@ class TestSyncEngineEnsureRemoteFolders:
     def mock_client(self):
         """Create a mock cloud client."""
         client = Mock(spec=StorageClientProtocol)
-        client.create_folder = Mock(return_value={"status": "success"})
+        client.create_folder = Mock(return_value={"status": "success", "id": 10})
         return client
 
     @pytest.fixture
@@ -1776,6 +2341,129 @@ class TestSyncEngineEnsureRemoteFolders:
         engine._ensure_remote_folders_exist(decisions, pair)
 
 
+class TestSyncEngineRemoteMoves:
+    @pytest.fixture
+    def mock_client(self):
+        return Mock(spec=StorageClientProtocol)
+
+    @pytest.fixture
+    def engine(self, mock_client, mock_entries_manager_factory):
+        output = Mock(spec=OutputHandlerProtocol)
+        output.quiet = True
+        return SyncEngine(mock_client, mock_entries_manager_factory, output=output)
+
+    def _pair(self, tmp_path, destination="/root"):
+        return SyncPair(
+            source=tmp_path, destination=destination, sync_mode=SyncMode.TWO_WAY
+        )
+
+    def _decision(self, new_path, old_path="old.txt"):
+        entry = Mock(spec=FileEntry)
+        entry.id = 123
+        entry.name = old_path.rsplit("/", 1)[-1]
+        entry.file_size = 100
+        entry.updated_at = "2025-01-01T00:00:00Z"
+        entry.hash = "hash"
+        remote_file = DestinationFile(entry, old_path)
+        return SyncDecision(
+            action=SyncAction.RENAME_DESTINATION,
+            reason="Move detected",
+            source_file=None,
+            destination_file=remote_file,
+            relative_path=old_path,
+            old_path=old_path,
+            new_path=new_path,
+        )
+
+    def test_remote_rename_in_same_folder_does_not_move(
+        self, engine, mock_client, tmp_path
+    ):
+        decision = self._decision("sub/new.txt", old_path="sub/old.txt")
+
+        engine._execute_rename_remote(decision, self._pair(tmp_path))
+
+        mock_client.move_file_entries.assert_not_called()
+        mock_client.update_file_entry.assert_called_once_with(
+            entry_id=123, name="new.txt"
+        )
+
+    def test_remote_move_to_existing_sibling_directory(
+        self, engine, mock_client, mock_entries_manager_factory, tmp_path
+    ):
+        mock_entries_manager_factory.manager.find_folder_by_name.side_effect = [
+            Mock(id=10),
+            Mock(id=20),
+        ]
+        decision = self._decision("sibling/new.txt")
+
+        engine._execute_rename_remote(decision, self._pair(tmp_path))
+
+        mock_client.move_file_entries.assert_called_once_with(
+            entry_ids=[123], destination_id=20
+        )
+        mock_client.update_file_entry.assert_called_once_with(
+            entry_id=123, name="new.txt"
+        )
+
+    def test_remote_move_creates_nested_destination(
+        self, engine, mock_client, mock_entries_manager_factory, tmp_path
+    ):
+        mock_entries_manager_factory.manager.find_folder_by_name.side_effect = [
+            Mock(id=10),
+            None,
+            None,
+        ]
+        mock_client.create_folder.side_effect = [
+            {"status": "success", "id": 20},
+            {"status": "success", "id": 30},
+        ]
+        decision = self._decision("new/nested/new.txt")
+
+        engine._execute_rename_remote(decision, self._pair(tmp_path))
+
+        assert mock_client.create_folder.call_args_list == [
+            call(name="new", parent_id=10, storage_id=0),
+            call(name="nested", parent_id=20, storage_id=0),
+        ]
+        mock_client.move_file_entries.assert_called_once_with(
+            entry_ids=[123], destination_id=30
+        )
+
+    def test_remote_moves_resolve_duplicate_folder_names_by_parent_id(
+        self, engine, mock_client, mock_entries_manager_factory, tmp_path
+    ):
+        manager = mock_entries_manager_factory.manager
+        manager.find_folder_by_name.side_effect = [
+            Mock(id=1),
+            Mock(id=2),
+            Mock(id=3),
+            Mock(id=1),
+            Mock(id=4),
+            Mock(id=5),
+        ]
+
+        engine._execute_rename_remote(
+            self._decision("a/b/first.txt"), self._pair(tmp_path)
+        )
+        engine._execute_rename_remote(
+            self._decision("x/b/second.txt", old_path="other.txt"),
+            self._pair(tmp_path),
+        )
+
+        assert manager.find_folder_by_name.call_args_list == [
+            call("root", parent_id=0),
+            call("a", parent_id=1),
+            call("b", parent_id=2),
+            call("root", parent_id=0),
+            call("x", parent_id=1),
+            call("b", parent_id=4),
+        ]
+        assert mock_client.move_file_entries.call_args_list == [
+            call(entry_ids=[123], destination_id=3),
+            call(entry_ids=[123], destination_id=5),
+        ]
+
+
 class TestSyncEngineExecuteOrderedOperations:
     """Tests for ordered execution methods."""
 
@@ -1895,6 +2583,237 @@ class TestSyncEngineExecuteOrderedOperations:
             max_workers=1,
         )
 
+    def test_execute_decisions_counts_only_successful_uploads(
+        self, mock_client, mock_entries_manager_factory, mock_output_quiet, temp_dir
+    ):
+        from syncengine.results import OperationStatus
+
+        source_path = temp_dir / "upload.txt"
+        source_path.write_text("content")
+        decision = SyncDecision(
+            action=SyncAction.UPLOAD,
+            reason="new file",
+            source_file=SourceFile.from_path(source_path, temp_dir),
+            destination_file=None,
+            relative_path="upload.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output_quiet
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            engine.operations, "upload_file", side_effect=RuntimeError("upload failed")
+        ):
+            result = engine._execute_decisions([decision], pair, 1024, 1024, None)
+
+        assert result.to_dict()["uploads"] == 0
+        assert result.to_dict()["errors"] == 1
+        assert result.operation_results[0].status == OperationStatus.FAILED
+
+    def test_execute_decisions_does_not_count_failed_downloads(
+        self, mock_client, mock_entries_manager_factory, mock_output_quiet, temp_dir
+    ):
+        from syncengine.results import OperationStatus
+
+        destination_file = DestinationFile(
+            entry=FileEntry(id=1, type="file", name="remote.txt"),
+            relative_path="remote.txt",
+        )
+        decision = SyncDecision(
+            action=SyncAction.DOWNLOAD,
+            reason="new remote file",
+            source_file=None,
+            destination_file=destination_file,
+            relative_path="remote.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output_quiet
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            engine.operations,
+            "download_file",
+            side_effect=RuntimeError("download failed"),
+        ):
+            result = engine._execute_decisions([decision], pair, 1024, 1024, None)
+
+        assert result.to_dict()["downloads"] == 0
+        assert result.to_dict()["errors"] == 1
+        assert result.operation_results[0].status == OperationStatus.FAILED
+
+    def test_execute_decisions_skips_disappeared_uploads(
+        self, mock_client, mock_entries_manager_factory, mock_output_quiet, temp_dir
+    ):
+        from syncengine.results import OperationStatus
+
+        decision = SyncDecision(
+            action=SyncAction.UPLOAD,
+            reason="new file",
+            source_file=SourceFile(
+                path=temp_dir / "missing.txt",
+                relative_path="missing.txt",
+                size=1,
+                mtime=0,
+            ),
+            destination_file=None,
+            relative_path="missing.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output_quiet
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        result = engine._execute_decisions([decision], pair, 1024, 1024, None)
+
+        assert result.to_dict()["uploads"] == 0
+        assert result.to_dict()["skips"] == 1
+        assert result.operation_results[0].status == OperationStatus.SKIPPED
+
+    def test_upload_decisions_counts_failed_upload_as_error(
+        self, mock_client, mock_entries_manager_factory, mock_output_quiet, temp_dir
+    ):
+        source_path = temp_dir / "upload.txt"
+        source_path.write_text("content")
+        decision = SyncDecision(
+            action=SyncAction.UPLOAD,
+            reason="new file",
+            source_file=SourceFile.from_path(source_path, temp_dir),
+            destination_file=None,
+            relative_path="upload.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output_quiet
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            engine.operations,
+            "upload_file",
+            side_effect=RuntimeError("upload failed"),
+        ):
+            stats = engine._execute_upload_decisions([decision], pair, 1024, 1024, None)
+
+        assert stats["uploads"] == 0
+        assert stats["errors"] == 1
+
+    def test_download_decisions_counts_failed_download_as_error(
+        self, mock_client, mock_entries_manager_factory, mock_output_quiet, temp_dir
+    ):
+        destination_file = DestinationFile(
+            entry=FileEntry(id=1, type="file", name="remote.txt"),
+            relative_path="remote.txt",
+        )
+        decision = SyncDecision(
+            action=SyncAction.DOWNLOAD,
+            reason="new remote file",
+            source_file=None,
+            destination_file=destination_file,
+            relative_path="remote.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output_quiet
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/remote",
+            sync_mode=SyncMode.TWO_WAY,
+        )
+
+        with patch.object(
+            engine.operations,
+            "download_file",
+            side_effect=RuntimeError("download failed"),
+        ):
+            stats = engine._execute_download_decisions([decision], pair)
+
+        assert stats["downloads"] == 0
+        assert stats["errors"] == 1
+
+    @pytest.mark.parametrize("quiet", [True, False])
+    def test_execute_decisions_parallel_uses_shared_progress_pipeline(
+        self, mock_client, mock_entries_manager_factory, temp_dir, quiet
+    ):
+        output = Mock(spec=OutputHandlerProtocol)
+        output.quiet = quiet
+        engine = SyncEngine(mock_client, mock_entries_manager_factory, output=output)
+        pair = SyncPair(temp_dir, "/remote", SyncMode.TWO_WAY)
+        decisions = []
+        for name in ("first.txt", "second.txt"):
+            path = temp_dir / name
+            path.write_text(name)
+            decisions.append(
+                SyncDecision(
+                    action=SyncAction.UPLOAD,
+                    reason="new file",
+                    source_file=SourceFile.from_path(path, temp_dir),
+                    destination_file=None,
+                    relative_path=name,
+                )
+            )
+
+        folder_creation_patch = patch.object(engine, "_ensure_remote_folders_exist")
+        upload_patch = patch.object(engine.operations, "upload_file")
+        with folder_creation_patch, upload_patch:
+            result = engine._execute_decisions(
+                decisions, pair, 1024, 1024, None, max_workers=2
+            )
+
+        assert result.to_dict()["uploads"] == 2
+        assert result.to_dict()["errors"] == 0
+
+    def test_execute_decisions_progress_records_failure_and_cancellation(
+        self, mock_client, mock_entries_manager_factory, mock_output, temp_dir
+    ):
+        from syncengine.results import OperationStatus
+
+        path = temp_dir / "upload.txt"
+        path.write_text("content")
+        decision = SyncDecision(
+            action=SyncAction.UPLOAD,
+            reason="new file",
+            source_file=SourceFile.from_path(path, temp_dir),
+            destination_file=None,
+            relative_path="upload.txt",
+        )
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output
+        )
+        pair = SyncPair(temp_dir, "/remote", SyncMode.TWO_WAY)
+
+        with patch.object(
+            engine.operations, "upload_file", side_effect=RuntimeError("upload failed")
+        ):
+            failed = engine._execute_decisions([decision], pair, 1024, 1024, None)
+
+        assert failed.to_dict()["uploads"] == 0
+        assert failed.to_dict()["errors"] == 1
+        assert failed.operation_results[0].status == OperationStatus.FAILED
+
+        engine.cancel()
+        cancelled = engine._execute_decisions([decision], pair, 1024, 1024, None)
+
+        assert cancelled.to_dict()["uploads"] == 0
+        assert cancelled.to_dict()["cancelled"] == 1
+        assert cancelled.operation_results[0].status == OperationStatus.CANCELLED
+
 
 class TestForceUploadDownload:
     """Tests for force_upload and force_download functionality."""
@@ -1980,6 +2899,84 @@ class TestForceUploadDownload:
         # file1.txt should be skipped, file2.txt should be uploaded
         assert stats["skips"] >= 1  # At least file1.txt is skipped
         assert stats["uploads"] == 1  # file2.txt is uploaded
+
+    @pytest.mark.parametrize(
+        ("sync_mode", "use_streaming"),
+        [
+            (SyncMode.SOURCE_TO_DESTINATION, True),
+            (SyncMode.TWO_WAY, False),
+            (SyncMode.TWO_WAY, True),
+        ],
+    )
+    def test_force_upload_paths_only_uploads_selected_path(
+        self,
+        mock_client,
+        mock_entries_manager_factory,
+        mock_output,
+        temp_dir,
+        sync_mode,
+        use_streaming,
+    ):
+        replacement_path = temp_dir / "folder1" / "replace-me.dat"
+        replacement_path.parent.mkdir()
+        replacement_path.write_text("same content")
+        unchanged_path = temp_dir / "folder2" / "replace-me.dat"
+        unchanged_path.parent.mkdir()
+        unchanged_path.write_text("same content")
+        (temp_dir / "new.dat").write_text("new content")
+        content_hash = hashlib.md5(b"same content", usedforsecurity=False).hexdigest()
+        remote_entries = [
+            (
+                FileEntry(
+                    id=1,
+                    name="replace-me.dat",
+                    type="file",
+                    file_size=len("same content"),
+                    hash=content_hash,
+                ),
+                "folder1/replace-me.dat",
+            ),
+            (
+                FileEntry(
+                    id=2,
+                    name="replace-me.dat",
+                    type="file",
+                    file_size=len("same content"),
+                    hash=content_hash,
+                ),
+                "folder2/replace-me.dat",
+            ),
+        ]
+        manager = mock_entries_manager_factory.manager
+        manager.get_all_recursive.return_value = remote_entries
+        manager.iter_all_recursive.side_effect = lambda **kwargs: iter([remote_entries])
+        manager.find_folder_by_name.return_value = Mock(id=42, name="remote")
+
+        engine = SyncEngine(
+            mock_client, mock_entries_manager_factory, output=mock_output
+        )
+        pair = SyncPair(
+            source=temp_dir,
+            destination="/",
+            sync_mode=sync_mode,
+            storage_id=0,
+        )
+
+        stats = engine.sync_pair(
+            pair,
+            use_streaming=use_streaming,
+            force_upload_paths={"folder1/replace-me.dat"},
+        )
+
+        assert stats["uploads"] == 2
+        assert stats["downloads"] == 0
+        assert stats["conflicts"] == 0
+        assert stats["deletes_local"] == 0
+        assert stats["deletes_remote"] == 0
+        assert {
+            call.kwargs["relative_path"]
+            for call in mock_client.upload_file.call_args_list
+        } == {"new.dat", "folder1/replace-me.dat"}
 
     def test_force_upload_traditional_mode(
         self, mock_client, mock_entries_manager_factory, mock_output, temp_dir

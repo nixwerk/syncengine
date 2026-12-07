@@ -23,9 +23,9 @@ class ComparisonMode(Enum):
     1. If both sides have content hash, compare hashes
     2. If hashes match, files are identical (skip sync)
     3. If hashes differ, files need sync
-    4. If hashes unavailable, fall back to mtime + size comparison
+    4. If hashes are unavailable, fall back to mtime + size comparison
+       (if mtime is also unavailable, files are not treated as identical)
     5. If hashes match but mtime differs, trust hash (no sync needed)
-
     Use when:
     - Remote storage provides content hashes (e.g., MD5)
     - You want the current default behavior
@@ -38,7 +38,7 @@ class ComparisonMode(Enum):
     1. Skip hash computation entirely
     2. Skip mtime comparison
     3. Files considered identical if sizes match
-    4. If sizes differ, use mtime to determine which is newer
+    4. If sizes differ, files are different; sync mode determines direction
 
     Use when:
     - Remote doesn't provide content hashes (e.g., encrypted vaults)
@@ -112,22 +112,11 @@ class ComparisonMode(Enum):
 
 @dataclass
 class FileEntry:
-    """Generic file entry representing a remote file or folder.
+    """Concrete remote entry with content metadata and optional download address.
 
-    This is a concrete implementation of the FileEntryProtocol that can
-    be used by cloud service implementations or for testing.
-
-    Attributes:
-        id: Unique stable identifier for the entry (persists across renames).
-            Used for file operations (download, delete, rename).
-        type: Entry type - "file" or "folder"
-        file_size: Size in bytes (0 for folders)
-        hash: Content hash (e.g., MD5) for integrity verification (optional).
-            Used for content comparison only, not for file identification.
-            Can be empty string if content hashing unavailable.
-        name: File or folder name
-        updated_at: ISO timestamp of last modification (optional)
-        parent_id: Parent folder ID (optional)
+    ``hash`` is reserved for content comparison. ``download_id`` is a separate,
+    optional address used by the storage API. Leaving it unset preserves legacy
+    adapters, which may use a non-empty ``hash`` for download requests.
     """
 
     id: int
@@ -137,6 +126,7 @@ class FileEntry:
     hash: str = ""
     updated_at: Optional[str] = None
     parent_id: Optional[int] = None
+    download_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         """Validate entry type."""
@@ -181,7 +171,7 @@ class SyncConfig:
 
     ignore_file_name: str = ".syncignore"
     local_trash_dir_name: str = ".syncengine.trash.source"
-    state_dir_name: str = "syncengine"
+    state_dir_name: Optional[str] = None
     app_name: str = "syncengine"
     verify_operations: bool = True
     comparison_mode: ComparisonMode = ComparisonMode.HASH_THEN_MTIME
@@ -193,10 +183,12 @@ class SyncConfig:
             raise ValueError("ignore_file_name cannot be empty")
         if not self.local_trash_dir_name:
             raise ValueError("local_trash_dir_name cannot be empty")
-        if not self.state_dir_name:
-            raise ValueError("state_dir_name cannot be empty")
         if not self.app_name:
             raise ValueError("app_name cannot be empty")
+        if self.state_dir_name is None:
+            self.state_dir_name = self.app_name
+        if not self.state_dir_name:
+            raise ValueError("state_dir_name cannot be empty")
 
         # Validate comparison mode is supported if modes are restricted
         if self.supported_comparison_modes is not None:
