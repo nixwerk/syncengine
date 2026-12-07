@@ -20,6 +20,7 @@ from syncengine.models import FileEntry
 from syncengine.modes import SyncMode
 from syncengine.pair import SyncPair
 from syncengine.protocols import (
+    LEGACY_STORAGE_CAPABILITIES,
     FileEntriesManagerProtocol,
     OutputHandlerProtocol,
     StorageClientProtocol,
@@ -53,6 +54,7 @@ def mock_entries_manager_factory():
 def mock_client():
     """Create a mock storage client."""
     client = Mock(spec=StorageClientProtocol)
+    client.capabilities = LEGACY_STORAGE_CAPABILITIES
     client.delete_file_entries = Mock(return_value={"deleted": True})
     client.upload_file = Mock(return_value={"status": "success", "id": 1})
     return client

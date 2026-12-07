@@ -30,28 +30,30 @@ class TestSyncMode:
         )
         assert SyncMode.from_string("destinationBackup") == SyncMode.DESTINATION_BACKUP
 
-    def test_from_string_abbreviations(self):
-        """Test parsing abbreviated sync mode names."""
-        assert SyncMode.from_string("tw") == SyncMode.TWO_WAY
-        assert SyncMode.from_string("std") == SyncMode.SOURCE_TO_DESTINATION
-        assert SyncMode.from_string("sb") == SyncMode.SOURCE_BACKUP
-        assert SyncMode.from_string("dts") == SyncMode.DESTINATION_TO_SOURCE
-        assert SyncMode.from_string("db") == SyncMode.DESTINATION_BACKUP
+    @pytest.mark.parametrize(
+        "alias",
+        [
+            "tw",
+            "std",
+            "sb",
+            "dts",
+            "db",
+            "ltc",
+            "lb",
+            "ctl",
+            "cb",
+            "localToCloud",
+            "cloudToLocal",
+            "localBackup",
+            "cloudBackup",
+        ],
+    )
+    def test_from_string_rejects_aliases(self, alias):
+        with pytest.raises(ValueError, match="Invalid sync mode"):
+            SyncMode.from_string(alias)
 
-    def test_from_string_legacy_aliases(self):
-        """Test parsing legacy pydrime CLI aliases."""
-        assert SyncMode.from_string("localToCloud") == SyncMode.SOURCE_TO_DESTINATION
-        assert SyncMode.from_string("cloudToLocal") == SyncMode.DESTINATION_TO_SOURCE
-        assert SyncMode.from_string("localBackup") == SyncMode.SOURCE_BACKUP
-        assert SyncMode.from_string("cloudBackup") == SyncMode.DESTINATION_BACKUP
-        # Test case insensitivity
-        assert SyncMode.from_string("CLOUDBACKUP") == SyncMode.DESTINATION_BACKUP
-        assert SyncMode.from_string("LocalToCloud") == SyncMode.SOURCE_TO_DESTINATION
-
-    def test_from_string_case_insensitive(self):
-        """Test that parsing is case-insensitive."""
+    def test_from_string_case_insensitive_canonical_values(self):
         assert SyncMode.from_string("TWOWAY") == SyncMode.TWO_WAY
-        assert SyncMode.from_string("TW") == SyncMode.TWO_WAY
         assert (
             SyncMode.from_string("SourceToDestination")
             == SyncMode.SOURCE_TO_DESTINATION

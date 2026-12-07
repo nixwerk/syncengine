@@ -50,7 +50,7 @@ class IncrementalSyncStrategy:
         # Initialize components
         manager = engine.entries_manager_factory(engine.client, pair.storage_id)
         logger.debug(f"FileEntriesManager created with storage_id={pair.storage_id}")
-        stats = engine._create_empty_stats()
+        stats = context.reporter.create_empty_stats()
 
         # Setup remote folder and get existing files
         # When remote is "/" or empty, files sync directly to cloud root (folder_id=0)
@@ -58,7 +58,7 @@ class IncrementalSyncStrategy:
         remote_folder_id = (
             pair.parent_id
             if pair.parent_id is not None
-            else engine._setup_incremental_remote(pair, manager, dry_run)
+            else context.remote_tree.setup_pair_destination(pair, manager, dry_run)
         )
         if pair.parent_id is not None:
             logger.debug(f"Using parent_id from pair: {remote_folder_id}")
@@ -92,12 +92,13 @@ class IncrementalSyncStrategy:
                         f"Remote folder '{effective_remote_name}' will be created"
                     )
 
-        (
-            remote_file_set,
-            remote_file_ids,
-            remote_file_sizes,
-            destination_scan_complete,
-        ) = engine._get_remote_file_set(pair, manager, remote_folder_id)
+        remote_file_index = engine.remote_tree_service.get_file_set(
+            pair, manager, remote_folder_id
+        )
+        remote_file_set = remote_file_index.paths
+        remote_file_ids = remote_file_index.entry_ids
+        remote_file_sizes = remote_file_index.sizes
+        destination_scan_complete = remote_file_index.complete
         logger.debug(
             f"Remote file set: {len(remote_file_set)} files found in workspace "
             f"{pair.storage_id}, folder_id={remote_folder_id}"
@@ -134,7 +135,7 @@ class IncrementalSyncStrategy:
             total_dirs_processed += 1
 
             # Process single directory
-            dir_result = engine._process_incremental_directory(
+            dir_result = context.execution.process_incremental_directory(
                 current_dir=current_dir,
                 pair=pair,
                 scanner=scanner,
@@ -178,7 +179,7 @@ class IncrementalSyncStrategy:
         if pair.sync_mode == SyncMode.SOURCE_TO_DESTINATION:
             files_to_delete = remote_file_set - local_file_set
             if files_to_delete and local_scan_complete and destination_scan_complete:
-                engine._delete_remote_files_incremental(
+                context.execution.delete_remote_files_incremental(
                     files_to_delete=files_to_delete,
                     remote_file_ids=remote_file_ids,
                     stats=stats,
@@ -203,6 +204,6 @@ class IncrementalSyncStrategy:
         )
 
         if not engine.output.quiet:
-            engine._display_summary(stats, dry_run=dry_run)
+            context.reporter.display_summary(stats, dry_run=dry_run)
 
         return SyncResult.from_statistics(stats, dry_run=dry_run)

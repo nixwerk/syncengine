@@ -1,10 +1,41 @@
 Changelog
 =========
 
-This page documents all notable changes to SyncEngine.
-
-Version 0.2.0 (2025-01-XX)
+This page documents all notable changes to SyncEngine. Earlier version sections are
+historical notes. For upgrades to 0.4.0, use :doc:`migration_0_4`.
+Version 0.4.0 (Unreleased)
 --------------------------
+
+Breaking changes
+~~~~~~~~~~~~~~~~
+
+* ``SyncEngine.sync_pair()`` returns ``SyncResult`` with read-only mapping access
+  to its counters and a ``to_dict()`` conversion.
+* New state writes use schema version 3. Version 1 and version 2 state remain
+  readable.
+* Storage adapters use an opaque ``download_id`` for download addressing,
+  separate from content hashes and stable mutation IDs.
+* ``SyncConfig.verify_operations`` is removed. Complete two-way snapshots are
+  always verified before they are saved.
+* Deprecated JSON and literal parsers, undocumented helpers, short mode aliases,
+  and ``DEFAULT_LOCAL_TRASH_DIR_NAME`` are removed or renamed.
+
+Changed behavior
+~~~~~~~~~~~~~~~~
+
+* Unknown adapter capabilities are conservative. Adapters advertise supported
+  comparison and mutation features explicitly.
+* Source rename inference requires a unique device and file identity. Ambiguous
+  identities are not inferred as renames.
+* State writes are atomic and serialized per pair. Timestamps use aware UTC
+  values.
+* Transfer and operation concurrency defaults come from shared constants, and
+  semaphore over-release is rejected.
+
+See :doc:`migration_0_4` for application, configuration, state, and adapter upgrade steps.
+
+Version 0.2.0
+-------------
 
 New Features
 ~~~~~~~~~~~~

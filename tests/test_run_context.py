@@ -9,10 +9,15 @@ from syncengine.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MULTIPART_THRESHOLD,
 )
+from syncengine.execution_service import SyncExecutionService
 from syncengine.modes import SyncMode
 from syncengine.pair import SyncPair
+from syncengine.planner import SyncPlanner
+from syncengine.remote_tree import RemoteTreeService
+from syncengine.reporter import SyncReporter
 from syncengine.run_context import SyncRunContext, SyncRunOptions
 from syncengine.scanner import DirectoryScanner
+from syncengine.scanner_service import SyncScannerService
 from syncengine.state import SyncStateManager
 
 
@@ -60,12 +65,22 @@ def test_sync_run_context_keeps_run_collaborators_together(tmp_path: Path) -> No
     scanner = Mock(spec=DirectoryScanner)
     state_manager = Mock(spec=SyncStateManager)
     progress = Mock()
+    planner = Mock(spec=SyncPlanner)
+    execution = Mock(spec=SyncExecutionService)
+    reporter = Mock(spec=SyncReporter)
+    remote_tree = Mock(spec=RemoteTreeService)
+    scanner_service = Mock(spec=SyncScannerService)
 
     context = SyncRunContext(
         pair=pair,
         options=options,
         scanner=scanner,
-        state_manager=state_manager,
+        state_repository=state_manager,
+        planner=planner,
+        execution=execution,
+        reporter=reporter,
+        remote_tree=remote_tree,
+        scanner_service=scanner_service,
         progress=progress,
         user_set_initial_sync_preference=True,
     )
@@ -73,7 +88,11 @@ def test_sync_run_context_keeps_run_collaborators_together(tmp_path: Path) -> No
     assert context.pair is pair
     assert context.options is options
     assert context.scanner is scanner
-    assert context.state_manager is state_manager
+    assert context.state_repository is state_manager
     assert context.progress is progress
-    assert context.comparator is None
+    assert context.planner is planner
+    assert context.execution is execution
+    assert context.reporter is reporter
+    assert context.remote_tree is remote_tree
+    assert context.scanner_service is scanner_service
     assert context.user_set_initial_sync_preference is True

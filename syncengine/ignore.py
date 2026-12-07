@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
 
-from .constants import DEFAULT_IGNORE_FILE_NAME, DEFAULT_LOCAL_TRASH_DIR_NAME
+from .constants import DEFAULT_IGNORE_FILE_NAME, DEFAULT_SOURCE_TRASH_DIR_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -237,7 +237,7 @@ class IgnoreFileManager:
     ignore_file_name: str = DEFAULT_IGNORE_FILE_NAME
     """Name of the ignore file to look for"""
 
-    local_trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME
+    local_trash_dir_name: str = DEFAULT_SOURCE_TRASH_DIR_NAME
     """Name of the local trash directory (always excluded from sync)"""
 
     rules: list[IgnoreRule] = field(default_factory=list)

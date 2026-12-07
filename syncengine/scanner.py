@@ -8,7 +8,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any, Generic, Optional, TypeVar
 
-from .constants import DEFAULT_IGNORE_FILE_NAME, DEFAULT_LOCAL_TRASH_DIR_NAME
+from .constants import DEFAULT_IGNORE_FILE_NAME, DEFAULT_SOURCE_TRASH_DIR_NAME
 from .ignore import IgnoreFileManager
 from .protocols import FileEntryProtocol
 
@@ -37,6 +37,15 @@ class ScanResult(Generic[T]):
         return not self.issues
 
 
+@dataclass(frozen=True)
+class SourceIdentity:
+    """Filesystem identity used to verify source renames."""
+
+    device_id: int
+    file_id: int
+    creation_time: Optional[float]
+
+
 @dataclass
 class SourceFile:
     """Represents a source file with metadata."""
@@ -63,6 +72,13 @@ class SourceFile:
     creation_time: Optional[float] = None
     """Creation time (Unix timestamp) if available"""
 
+    device_id: int = 0
+    """Filesystem device identifier used with file_id for identity."""
+
+    @property
+    def identity(self) -> SourceIdentity:
+        return SourceIdentity(self.device_id, self.file_id, self.creation_time)
+
     @classmethod
     def from_path(cls, file_path: Path, base_path: Path) -> "SourceFile":
         """Create SourceFile from a path.
@@ -80,7 +96,7 @@ class SourceFile:
 
         # Get creation time if available (platform-dependent)
         creation_time: Optional[float] = None
-        # st_birthtime on macOS, st_ctime on Linux (though ctime is change time)
+        # st_birthtime is available on some filesystems
         stat_any: Any = stat  # Cast to Any to access platform-specific attributes
         if hasattr(stat_any, "st_birthtime"):
             creation_time = stat_any.st_birthtime
@@ -91,6 +107,7 @@ class SourceFile:
             size=stat.st_size,
             mtime=stat.st_mtime,
             file_id=stat.st_ino,
+            device_id=stat.st_dev,
             creation_time=creation_time,
         )
 
@@ -127,51 +144,7 @@ class SourceFile:
             size=stat_result.st_size,
             mtime=stat_result.st_mtime,
             file_id=stat_result.st_ino,
-            creation_time=creation_time,
-        )
-
-    @classmethod
-    def from_scandir_fast(
-        cls,
-        entry: os.DirEntry,
-        base_path_str: str,
-        base_path_len: int,
-    ) -> "SourceFile":
-        """Create SourceFile from os.DirEntry with minimal overhead.
-
-        This is the fastest path - uses string operations instead of Path objects
-        where possible, and uses cached stat from scandir.
-
-        Args:
-            entry: Directory entry from os.scandir()
-            base_path_str: Base path as string (with trailing separator)
-            base_path_len: Length of base_path_str for slicing
-
-        Returns:
-            SourceFile instance
-        """
-        # Get stat - cached on most platforms from scandir
-        stat_result = entry.stat(follow_symlinks=False)
-
-        # Calculate relative path using string slicing (faster than Path operations)
-        # entry.path is absolute, remove base_path prefix
-        rel_path = entry.path[base_path_len:]
-        # Convert backslashes to forward slashes for cross-platform compatibility
-        if os.sep != "/":
-            rel_path = rel_path.replace(os.sep, "/")
-
-        # Get creation time if available (platform-dependent)
-        creation_time: Optional[float] = None
-        stat_any: Any = stat_result
-        if hasattr(stat_any, "st_birthtime"):
-            creation_time = stat_any.st_birthtime
-
-        return cls(
-            path=Path(entry.path),
-            relative_path=rel_path,
-            size=stat_result.st_size,
-            mtime=stat_result.st_mtime,
-            file_id=stat_result.st_ino,
+            device_id=stat_result.st_dev,
             creation_time=creation_time,
         )
 
@@ -207,6 +180,7 @@ class SourceFile:
             size=stat_result.st_size,
             mtime=stat_result.st_mtime,
             file_id=stat_result.st_ino,
+            device_id=stat_result.st_dev,
             creation_time=creation_time,
         )
 
@@ -304,7 +278,7 @@ class DirectoryScanner:
         exclude_dot_files: bool = False,
         use_ignore_files: bool = True,
         ignore_file_name: str = DEFAULT_IGNORE_FILE_NAME,
-        local_trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME,
+        local_trash_dir_name: str = DEFAULT_SOURCE_TRASH_DIR_NAME,
         use_recursive_fallback: bool = False,
     ):
         """Initialize directory scanner.
@@ -574,17 +548,6 @@ class DirectoryScanner:
             result.issues.append(ScanIssue(directory, error))
 
         return result
-
-    def scan_source_single_level(
-        self,
-        directory: Path,
-        base_path: Optional[Path] = None,
-    ) -> tuple[list[SourceFile], list[str]]:
-        """Scan one directory level and return files and child paths."""
-        result, subdirs = self.scan_source_single_level_with_health(
-            directory, base_path
-        )
-        return result.files, subdirs
 
     def scan_source_single_level_with_health(
         self,

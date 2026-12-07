@@ -417,6 +417,8 @@ class TestCompareFilesWithRenames:
         size: int = 100,
         mtime: float = 1234567890.0,
         file_id: int = 1,
+        device_id: int = 0,
+        creation_time=None,
     ) -> SourceFile:
         """Create a SourceFile for testing."""
         return SourceFile(
@@ -425,6 +427,8 @@ class TestCompareFilesWithRenames:
             size=size,
             mtime=mtime,
             file_id=file_id,
+            device_id=device_id,
+            creation_time=creation_time,
         )
 
     def _create_remote_file(
@@ -509,6 +513,47 @@ class TestCompareFilesWithRenames:
         assert rename_decisions[0].old_path == "old.txt"
         assert rename_decisions[0].new_path == "new.txt"
 
+    def test_source_rename_falls_back_when_move_is_unsupported(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(file_id=1, path="old.txt", size=100, mtime=1234567890.0)
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_synced_files={"old.txt"},
+            previous_source_tree=previous_source_tree,
+            supports_move=False,
+        )
+        local_files = {"new.txt": self._create_local_file("new.txt", file_id=1)}
+        remote_files = {"old.txt": self._create_remote_file("old.txt", id=1)}
+
+        decisions = comparator.compare_files(local_files, remote_files)
+        actions = {decision.action for decision in decisions}
+
+        assert SyncAction.RENAME_DESTINATION not in actions
+        assert SyncAction.UPLOAD in actions
+        assert SyncAction.DELETE_DESTINATION in actions
+
+    def test_remote_rename_requires_stable_entry_ids(self):
+        previous_destination_tree = DestinationTree()
+        previous_destination_tree.add_item(
+            DestinationItemState(id=1, path="old.txt", size=100, mtime=1234567890.0)
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_synced_files={"old.txt"},
+            previous_destination_tree=previous_destination_tree,
+            supports_stable_entry_id=False,
+        )
+        local_files = {"old.txt": self._create_local_file("old.txt", file_id=1)}
+        remote_files = {"new.txt": self._create_remote_file("new.txt", id=1)}
+
+        decisions = comparator.compare_files(local_files, remote_files)
+
+        assert all(
+            decision.action != SyncAction.RENAME_SOURCE for decision in decisions
+        )
+
     def test_detect_renames_local(self):
         """Test _detect_renames for local file renames."""
         previous_local_tree = SourceTree()
@@ -544,9 +589,13 @@ class TestCompareFilesWithRenames:
 
         comparator._detect_renames(local_files, remote_files)
 
-        assert 1 in comparator._source_renames
-        assert comparator._source_renames[1] == "new_name.txt"
-        assert 2 not in comparator._source_renames  # Unchanged
+        identity = local_file_renamed.identity
+        assert identity in comparator._source_renames
+        assert comparator._source_renames[identity] == (
+            "old_name.txt",
+            "new_name.txt",
+        )
+        assert local_file_unchanged.identity not in comparator._source_renames
 
     def test_detect_renames_remote(self):
         """Test _detect_renames for remote file renames."""
@@ -586,6 +635,128 @@ class TestCompareFilesWithRenames:
         assert 100 in comparator._destination_renames
         assert comparator._destination_renames[100] == "new_name.txt"
         assert 200 not in comparator._destination_renames  # Unchanged
+
+    def test_source_rename_requires_matching_device_and_inode(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(
+                file_id=17,
+                device_id=1,
+                path="old.txt",
+                size=100,
+                mtime=1234567890.0,
+                creation_time=1000.0,
+            )
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_source_tree=previous_source_tree,
+        )
+        current = self._create_local_file(
+            "new.txt", file_id=17, device_id=2, creation_time=1000.0
+        )
+
+        comparator._detect_renames({"new.txt": current}, {})
+
+        assert comparator._source_renames == {}
+
+    def test_source_rename_requires_matching_inode(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(
+                file_id=17,
+                device_id=1,
+                path="old.txt",
+                size=100,
+                mtime=1234567890.0,
+                creation_time=1000.0,
+            )
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_source_tree=previous_source_tree,
+        )
+        current = self._create_local_file(
+            "new.txt", file_id=18, device_id=1, creation_time=1000.0
+        )
+
+        comparator._detect_renames({"new.txt": current}, {})
+
+        assert comparator._source_renames == {}
+
+    def test_source_rename_rejects_duplicate_hard_link_identity(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(
+                file_id=17,
+                device_id=1,
+                path="old.txt",
+                size=100,
+                mtime=1234567890.0,
+                creation_time=1000.0,
+            )
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_source_tree=previous_source_tree,
+        )
+        first = self._create_local_file(
+            "new-a.txt", file_id=17, device_id=1, creation_time=1000.0
+        )
+        second = self._create_local_file(
+            "new-b.txt", file_id=17, device_id=1, creation_time=1000.0
+        )
+
+        comparator._detect_renames({"new-a.txt": first, "new-b.txt": second}, {})
+
+        assert comparator._source_renames == {}
+
+    def test_source_rename_rejects_reused_inode_with_new_birth_time(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(
+                file_id=17,
+                device_id=1,
+                path="old.txt",
+                size=100,
+                mtime=1234567890.0,
+                creation_time=1000.0,
+            )
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_source_tree=previous_source_tree,
+        )
+        current = self._create_local_file(
+            "new.txt", file_id=17, device_id=1, creation_time=2000.0
+        )
+
+        comparator._detect_renames({"new.txt": current}, {})
+
+        assert comparator._source_renames == {}
+
+    def test_source_rename_rejects_ambiguous_identity_without_birth_time(self):
+        previous_source_tree = SourceTree()
+        previous_source_tree.add_item(
+            SourceItemState(
+                file_id=17,
+                device_id=1,
+                path="old.txt",
+                size=100,
+                mtime=1234567890.0,
+            )
+        )
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            previous_source_tree=previous_source_tree,
+        )
+        current = self._create_local_file(
+            "new.txt", size=101, file_id=17, device_id=1, mtime=1234567891.0
+        )
+
+        comparator._detect_renames({"new.txt": current}, {})
+
+        assert comparator._source_renames == {}
 
 
 class TestCompareSingleFile:

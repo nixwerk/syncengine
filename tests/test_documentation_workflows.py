@@ -3,7 +3,8 @@
 from pathlib import Path
 
 from benchmarks.test_utils import LocalStorageClient, create_entries_manager_factory
-from syncengine import DefaultOutputHandler, SyncEngine, SyncMode, SyncPair
+from syncengine import SyncEngine, SyncMode, SyncPair
+from syncengine.protocols import DefaultOutputHandler
 
 
 def test_quickstart_source_backup_workflow(tmp_path: Path) -> None:

@@ -6,8 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from syncengine.constants import DEFAULT_SOURCE_TRASH_DIR_NAME
 from syncengine.operations import (
-    DEFAULT_LOCAL_TRASH_DIR_NAME,
     SyncOperations,
     get_local_trash_path,
     move_to_local_trash,
@@ -15,8 +15,7 @@ from syncengine.operations import (
 )
 from syncengine.scanner import DestinationFile, SourceFile
 
-# Alias for backward compatibility in tests
-LOCAL_TRASH_DIR_NAME = DEFAULT_LOCAL_TRASH_DIR_NAME
+SOURCE_TRASH_DIR_NAME = DEFAULT_SOURCE_TRASH_DIR_NAME
 
 
 class TestGetLocalTrashPath:
@@ -25,7 +24,7 @@ class TestGetLocalTrashPath:
     def test_returns_correct_path(self, tmp_path: Path):
         """Test that the trash path is returned correctly."""
         result = get_local_trash_path(tmp_path)
-        assert result == tmp_path / LOCAL_TRASH_DIR_NAME
+        assert result == tmp_path / SOURCE_TRASH_DIR_NAME
 
     def test_returns_path_object(self, tmp_path: Path):
         """Test that the result is a Path object."""
@@ -48,7 +47,7 @@ class TestMoveToLocalTrash:
         assert not test_file.exists()
         # Result should be in trash directory
         assert result.exists()
-        assert LOCAL_TRASH_DIR_NAME in str(result)
+        assert SOURCE_TRASH_DIR_NAME in str(result)
         assert result.read_text() == "test content"
 
     def test_preserves_relative_path(self, tmp_path: Path):
@@ -260,16 +259,16 @@ class TestSyncOperationsDownloadFile:
         assert local_path.parent.exists()
 
         mock_client.download_file.assert_called_once_with(
-            file_id="abc123",
+            download_id="abc123",
             output_path=local_path,
             progress_callback=progress_cb,
         )
 
-    def test_download_uses_explicit_download_id(self, tmp_path: Path):
+    def test_download_uses_explicit_download_id_without_hash(self, tmp_path: Path):
         mock_client = MagicMock()
         mock_entry = MagicMock()
         mock_entry.id = 42
-        mock_entry.hash = "content-hash"
+        mock_entry.hash = ""
         mock_entry.download_id = "opaque-download-id"
         remote_file = DestinationFile(entry=mock_entry, relative_path="remote/file.txt")
         ops = SyncOperations(mock_client)
@@ -278,7 +277,7 @@ class TestSyncOperationsDownloadFile:
         ops.download_file(destination_file=remote_file, local_path=local_path)
 
         mock_client.download_file.assert_called_once_with(
-            file_id="opaque-download-id",
+            download_id="opaque-download-id",
             output_path=local_path,
             progress_callback=None,
         )
@@ -341,7 +340,7 @@ class TestSyncOperationsDeleteLocal:
 
         assert not test_file.exists()
         # File should be in trash
-        trash_dir = tmp_path / LOCAL_TRASH_DIR_NAME
+        trash_dir = tmp_path / SOURCE_TRASH_DIR_NAME
         assert trash_dir.exists()
 
     def test_permanent_delete(self, tmp_path: Path):
@@ -362,7 +361,7 @@ class TestSyncOperationsDeleteLocal:
 
         assert not test_file.exists()
         # No trash directory should be created
-        trash_dir = tmp_path / LOCAL_TRASH_DIR_NAME
+        trash_dir = tmp_path / SOURCE_TRASH_DIR_NAME
         assert not trash_dir.exists()
 
 

@@ -7,8 +7,8 @@ from typing import Any, Callable, Optional
 
 from .constants import (
     DEFAULT_CHUNK_SIZE,
-    DEFAULT_LOCAL_TRASH_DIR_NAME,
     DEFAULT_MULTIPART_THRESHOLD,
+    DEFAULT_SOURCE_TRASH_DIR_NAME,
 )
 from .protocols import StorageClientProtocol
 from .scanner import DestinationFile, SourceFile
@@ -16,7 +16,7 @@ from .scanner import DestinationFile, SourceFile
 
 def get_local_trash_path(
     sync_root: Path,
-    trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME,
+    trash_dir_name: str = DEFAULT_SOURCE_TRASH_DIR_NAME,
 ) -> Path:
     """Get the path to the local trash directory.
 
@@ -33,7 +33,7 @@ def get_local_trash_path(
 def move_to_local_trash(
     file_path: Path,
     sync_root: Path,
-    trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME,
+    trash_dir_name: str = DEFAULT_SOURCE_TRASH_DIR_NAME,
 ) -> Path:
     """Move a file to the local trash directory.
 
@@ -126,7 +126,7 @@ class SyncOperations:
     def __init__(
         self,
         client: StorageClientProtocol,
-        local_trash_dir_name: str = DEFAULT_LOCAL_TRASH_DIR_NAME,
+        local_trash_dir_name: str = DEFAULT_SOURCE_TRASH_DIR_NAME,
     ):
         """Initialize sync operations.
 
@@ -190,7 +190,7 @@ class SyncOperations:
         local_path.parent.mkdir(parents=True, exist_ok=True)
 
         return self.client.download_file(
-            file_id=destination_file.get_download_identifier(),
+            download_id=destination_file.get_download_identifier(),
             output_path=local_path,
             progress_callback=progress_callback,
         )

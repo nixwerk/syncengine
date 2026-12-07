@@ -17,6 +17,8 @@ SyncEngine synchronizes a local source directory with a destination storage adap
    benchmarks
    changelog
 
+   migration_0_4
+
 Quick example
 -------------
 

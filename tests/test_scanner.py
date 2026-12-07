@@ -28,6 +28,9 @@ class TestSourceFile:
         assert source.relative_path == "test.txt"
         assert source.size == 11
         assert source.mtime > 0
+        assert source.identity.device_id == source.device_id
+        assert source.identity.file_id == source.file_id
+        assert source.device_id == test_file.stat().st_dev
         # file_id may be 0 on some Windows filesystems
         assert source.file_id >= 0
 
@@ -61,59 +64,6 @@ class TestSourceFile:
                     # file_id may be 0 on some Windows filesystems
                     assert source.file_id >= 0
                     break
-
-    def test_from_scandir_fast(self, tmp_path):
-        """Test from_scandir_fast method."""
-        test_file = tmp_path / "fast.txt"
-        test_file.write_text("fast content")
-
-        base_path_str = str(tmp_path)
-        if not base_path_str.endswith(os.sep):
-            base_path_str += os.sep
-        base_len = len(base_path_str)
-
-        with os.scandir(tmp_path) as entries:
-            for entry in entries:
-                if entry.name == "fast.txt":
-                    source = SourceFile.from_scandir_fast(
-                        entry, base_path_str, base_len
-                    )
-
-                    assert source.relative_path == "fast.txt"
-                    assert source.size == 12
-                    assert source.mtime > 0
-                    break
-
-    def test_from_scandir_fast_with_backslash(self, tmp_path):
-        """Test from_scandir_fast handles path separators correctly."""
-        if os.sep != "/":
-            # Only test on Windows where backslashes are used
-            subdir = tmp_path / "subdir"
-            subdir.mkdir()
-            test_file = subdir / "test.txt"
-            test_file.write_text("content")
-
-            base_path_str = str(tmp_path)
-            if not base_path_str.endswith(os.sep):
-                base_path_str += os.sep
-            base_len = len(base_path_str)
-
-            # Scan subdirectory
-            for dirpath, _dirnames, filenames in os.walk(tmp_path):
-                if "test.txt" in filenames:
-                    abs_path = os.path.join(dirpath, "test.txt")
-                    with os.scandir(os.path.dirname(abs_path)) as entries:
-                        for entry in entries:
-                            if entry.name == "test.txt":
-                                source = SourceFile.from_scandir_fast(
-                                    entry, base_path_str, base_len
-                                )
-                                # Should use forward slashes
-                                assert (
-                                    "/" in source.relative_path
-                                    or source.relative_path == "test.txt"
-                                )
-                                break
 
     def test_from_stat_fast(self, tmp_path):
         """Test from_stat_fast method."""
@@ -329,72 +279,6 @@ class TestDirectoryScanner:
         assert result.complete is False
         assert [file.relative_path for file in result.files] == ["visible.txt"]
         assert result.issues[0].path == blocked_dir
-
-    def test_scan_source_single_level(self, tmp_path):
-        """Test scan_source_single_level."""
-        scanner = DirectoryScanner()
-
-        # Create files and subdirectories
-        (tmp_path / "file1.txt").write_text("content1")
-        (tmp_path / "file2.txt").write_text("content2")
-        subdir = tmp_path / "subdir"
-        subdir.mkdir()
-        (subdir / "nested.txt").write_text("nested")
-
-        files, subdirs = scanner.scan_source_single_level(tmp_path)
-
-        # Should find files in current directory
-        file_paths = [f.relative_path for f in files]
-        assert "file1.txt" in file_paths
-        assert "file2.txt" in file_paths
-        assert "subdir/nested.txt" not in file_paths  # Not recursive
-
-        # Should find subdirectory names
-        assert "subdir" in subdirs
-
-    def test_scan_source_single_level_with_ignore_file(self, tmp_path):
-        """Test single level scan loads ignore files."""
-        scanner = DirectoryScanner(use_ignore_files=True)
-
-        # Create ignore file
-        ignore_file = tmp_path / ".syncignore"
-        ignore_file.write_text("*.log\n")
-
-        # Create files
-        (tmp_path / "file.txt").write_text("keep")
-        (tmp_path / "debug.log").write_text("ignore")
-
-        files, subdirs = scanner.scan_source_single_level(tmp_path)
-
-        file_paths = [f.relative_path for f in files]
-        assert "file.txt" in file_paths
-        assert "debug.log" not in file_paths
-
-    def test_scan_source_single_level_ignore_subdirectories(self, tmp_path):
-        """Test single level scan ignores matching subdirectories."""
-        scanner = DirectoryScanner(ignore_patterns=["cache"])
-
-        # Create directories
-        (tmp_path / "keep").mkdir()
-        (tmp_path / "cache").mkdir()
-
-        files, subdirs = scanner.scan_source_single_level(tmp_path)
-
-        assert "keep" in subdirs
-        assert "cache" not in subdirs
-
-    def test_scan_source_single_level_with_permission_error(self, tmp_path):
-        """Test single level scan handles permission errors."""
-        scanner = DirectoryScanner()
-
-        # Create a file
-        (tmp_path / "file.txt").write_text("content")
-
-        # Should handle gracefully
-        files, subdirs = scanner.scan_source_single_level(tmp_path)
-
-        assert isinstance(files, list)
-        assert isinstance(subdirs, list)
 
     def test_scan_source_recursive_fallback(self, tmp_path):
         """Test the explicitly selected recursive scanner."""
@@ -792,28 +676,3 @@ class TestDirectoryScanner:
         except (OSError, AttributeError):
             # Skip on Windows or if chmod not supported
             pytest.skip("Permission tests not supported on this platform")
-
-    def test_scan_source_single_level_with_multiple_levels(self, tmp_path):
-        """Test single level scan doesn't descend into nested directories."""
-        scanner = DirectoryScanner()
-
-        # Create nested structure
-        (tmp_path / "file1.txt").write_text("level1")
-        subdir1 = tmp_path / "subdir1"
-        subdir1.mkdir()
-        (subdir1 / "file2.txt").write_text("level2")
-        subdir2 = subdir1 / "subdir2"
-        subdir2.mkdir()
-        (subdir2 / "file3.txt").write_text("level3")
-
-        files, subdirs = scanner.scan_source_single_level(tmp_path)
-
-        # Should only return files at root level
-        file_paths = [f.relative_path for f in files]
-        assert "file1.txt" in file_paths
-        assert "subdir1/file2.txt" not in file_paths
-        assert "subdir1/subdir2/file3.txt" not in file_paths
-
-        # Should return immediate subdirectories
-        assert "subdir1" in subdirs
-        assert "subdir2" not in subdirs  # Not immediate subdirectory

@@ -41,21 +41,23 @@ class StorageRateLimitError(StorageTransientError):
 
 @dataclass(frozen=True)
 class StorageCapabilities:
-    """Storage capabilities with content hashes distinct from download IDs.
+    """Storage features explicitly supported by an adapter."""
 
-    ``content_hash_algorithm`` names the algorithm used by ``hash`` when content
-    hashes are available. A missing per-entry hash remains possible even when
-    ``content_hash`` is true.
-    """
-
-    content_hash: bool = True
-    content_hash_algorithm: Optional[str] = "md5"
-    modification_time: bool = True
-    stable_entry_id: bool = True
-    move: bool = True
+    content_hash: bool = False
+    content_hash_algorithm: Optional[str] = None
+    modification_time: bool = False
+    stable_entry_id: bool = False
+    move: bool = False
 
 
-LEGACY_STORAGE_CAPABILITIES = StorageCapabilities()
+UNKNOWN_STORAGE_CAPABILITIES = StorageCapabilities()
+LEGACY_STORAGE_CAPABILITIES = StorageCapabilities(
+    content_hash=True,
+    content_hash_algorithm="md5",
+    modification_time=True,
+    stable_entry_id=True,
+    move=True,
+)
 
 
 @runtime_checkable
@@ -67,11 +69,11 @@ class StorageCapabilitiesProvider(Protocol):
 
 
 def get_storage_capabilities(client: object) -> StorageCapabilities:
-    """Return adapter capabilities, preserving legacy protocol assumptions."""
+    """Return advertised capabilities or conservative unknown capabilities."""
     capabilities = getattr(client, "capabilities", None)
     if isinstance(capabilities, StorageCapabilities):
         return capabilities
-    return LEGACY_STORAGE_CAPABILITIES
+    return UNKNOWN_STORAGE_CAPABILITIES
 
 
 @runtime_checkable
@@ -141,8 +143,8 @@ class StorageClientProtocol(Protocol):
     Any storage client that implements these methods can be used with syncengine
     for file synchronization. Adapters may optionally publish a
     ``capabilities: StorageCapabilities`` attribute. If absent, ``SyncEngine``
-    assumes the legacy capabilities represented by
-    ``LEGACY_STORAGE_CAPABILITIES``. Adapters should translate native failures
+    uses conservative unknown capabilities represented by
+    ``UNKNOWN_STORAGE_CAPABILITIES``. Adapters should translate native failures
     into the typed ``StorageError`` subclasses defined in this module.
     """
 
@@ -174,24 +176,21 @@ class StorageClientProtocol(Protocol):
 
     def download_file(
         self,
-        file_id: str,
+        download_id: str,
         output_path: Path,
         progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Path:
         """Download a file from destination storage.
 
         Args:
-            file_id: Download address returned by
-                DestinationFile.get_download_identifier(). Modern entries provide
-                an opaque ``download_id``; legacy entries may fall back to a
-                non-empty content hash. This fallback can reuse ``hash``.
-                The download address is not the stable integer ``FileEntry.id``.
-            output_path: Source path where file should be saved
-            progress_callback: Callback for download progress
-                (bytes_downloaded, total)
+            download_id: Opaque download address returned by
+                DestinationFile.get_download_identifier(). It is distinct from the
+                content hash and stable integer FileEntry.id.
+            output_path: Source path where the downloaded file should be saved.
+            progress_callback: Callback for download progress (bytes_downloaded, total).
 
         Returns:
-            Path where file was saved
+            Path where the downloaded file was saved.
         """
         ...
 

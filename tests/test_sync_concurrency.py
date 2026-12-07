@@ -7,13 +7,14 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from syncengine import (
+from syncengine.concurrency import (
     AsyncSemaphore,
     AsyncSyncPauseController,
     ConcurrencyLimits,
     Semaphore,
     SyncPauseController,
 )
+from syncengine.constants import DEFAULT_OPERATIONS_LIMIT, DEFAULT_TRANSFERS_LIMIT
 
 
 class TestSemaphore:
@@ -44,6 +45,14 @@ class TestSemaphore:
 
         sem.release()
         assert sem.available == 3
+
+    def test_release_cannot_exceed_max_permits(self):
+        semaphore = Semaphore(1)
+
+        with pytest.raises(ValueError, match="Semaphore released too many times"):
+            semaphore.release()
+
+        assert semaphore.available == 1
 
     def test_acquire_non_blocking(self):
         """Test non-blocking acquire."""
@@ -156,6 +165,17 @@ class TestAsyncSemaphore:
 
         asyncio.run(run_test())
 
+    def test_release_cannot_exceed_max_permits(self):
+        async def run_test():
+            semaphore = AsyncSemaphore(1)
+
+            with pytest.raises(ValueError, match="Semaphore released too many times"):
+                semaphore.release()
+
+            assert semaphore.available == 1
+
+        asyncio.run(run_test())
+
     def test_async_context_manager(self):
         """Test async context manager."""
 
@@ -200,8 +220,10 @@ class TestConcurrencyLimits:
     def test_default_limits(self):
         """Test default concurrency limits."""
         limits = ConcurrencyLimits()
-        assert limits.transfers_limit == 10
-        assert limits.operations_limit == 20
+        assert limits.transfers_limit == DEFAULT_TRANSFERS_LIMIT
+        assert limits.operations_limit == DEFAULT_OPERATIONS_LIMIT
+        assert ConcurrencyLimits.DEFAULT_TRANSFERS_LIMIT == DEFAULT_TRANSFERS_LIMIT
+        assert ConcurrencyLimits.DEFAULT_OPERATIONS_LIMIT == DEFAULT_OPERATIONS_LIMIT
 
     def test_custom_limits(self):
         """Test custom concurrency limits."""

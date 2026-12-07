@@ -1,5 +1,6 @@
 """Typed outcomes and statistics for synchronization runs."""
 
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from threading import Lock
@@ -27,8 +28,8 @@ class OperationResult:
     error: Optional[Exception] = None
 
 
-@dataclass
-class SyncResult:
+@dataclass(eq=False)
+class SyncResult(Mapping[str, int]):
     """Typed aggregate for a sync run, convertible to the legacy statistics dict."""
 
     dry_run: bool = False
@@ -44,6 +45,20 @@ class SyncResult:
     cancelled: int = 0
     operation_results: list[OperationResult] = field(default_factory=list)
     _lock: Lock = field(default_factory=Lock, repr=False, compare=False)
+
+    def __getitem__(self, key: str) -> int:
+        return self.to_dict()[key]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.to_dict())
+
+    def __len__(self) -> int:
+        return len(self.to_dict())
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, Mapping):
+            return self.to_dict() == dict(other)
+        return False
 
     @classmethod
     def from_decisions(

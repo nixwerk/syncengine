@@ -55,21 +55,23 @@ engine mode.
 ## Configuration and options
 
 Pass `SyncConfig` to `SyncEngine` for shared behavior such as comparison mode,
-ignore-file name, local trash directory, state directory, and post-operation
-verification. Per-run options remain on `sync_pair()`, including `dry_run`,
-`files_to_skip`, `file_renames`, `force_upload`, `force_download`, `max_workers`, and
-`sync_progress_tracker`.
+ignore-file name, source-trash directory, and state directory. Complete `TWO_WAY` state
+snapshots are verified before they are saved. This verification is always on. Per-run
+options remain on `sync_pair()`, including `dry_run`, `files_to_skip`, `file_renames`,
+`force_upload`, `force_download`, `max_workers`, and `sync_progress_tracker`.
 
-`sync_pair()` returns a dictionary with `uploads`, `downloads`, `deletes_local`,
-`deletes_remote`, `renames_local`, `renames_remote`, `skips`, `conflicts`, `errors`, and
-`cancelled` counts.
+`sync_pair()` returns `SyncResult`. Read counters as attributes, such as
+`result.uploads`, or with read-only mapping access, such as `result["uploads"]`. Call
+`result.to_dict()` when a mutable dictionary is needed.
 
 ## Progress
 
 ```python
 from syncengine import SyncProgressTracker
 
-tracker = SyncProgressTracker(callback=lambda event: print(event.event, event.file_path))
+tracker = SyncProgressTracker(
+    callback=lambda event: print(event.event, event.file_path)
+)
 stats = engine.sync_pair(pair, sync_progress_tracker=tracker)
 ```
 
@@ -97,4 +99,4 @@ ruff format --check .
 
 See the [quickstart](docs/quickstart.rst), [API reference](docs/api_reference.rst),
 [storage protocols](docs/protocols.rst), and [sync modes](docs/sync_modes.rst) for
-details.
+details. For breaking changes, see the [0.4 migration guide](docs/migration_0_4.rst).

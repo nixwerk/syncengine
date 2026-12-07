@@ -48,6 +48,30 @@ class TestComparisonModeHashThenMtime:
         assert decision.action == SyncAction.SKIP
         assert "identical" in decision.reason.lower()
 
+    def test_unknown_capabilities_do_not_trust_hash_or_mtime(self, tmp_path):
+        source_path = tmp_path / "source.txt"
+        source_path.write_text("same-size")
+        source = SourceFile.from_path(source_path, tmp_path)
+        entry = MagicMock()
+        entry.id = 1
+        entry.hash = hashlib.md5(b"same-size").hexdigest()
+        entry.file_size = source.size
+        entry.updated_at = datetime.fromtimestamp(
+            source.mtime, tz=timezone.utc
+        ).strftime("%Y-%m-%dT%H:%M:%SZ")
+        destination = DestinationFile(entry, "source.txt")
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            content_hash_algorithm=None,
+            supports_modification_time=False,
+        )
+
+        decision = comparator.compare_files(
+            {"source.txt": source}, {"source.txt": destination}
+        )[0]
+
+        assert decision.action == SyncAction.CONFLICT
+
     def test_same_size_different_hash_uploads(self, tmp_path):
         """Same size but different hash should upload (mtime decides direction)."""
         import time
@@ -140,9 +164,9 @@ class TestComparisonModeHashThenMtime:
         )[0]
 
         assert decision.action == SyncAction.UPLOAD
-        assert "neither hash nor mtime" in decision.reason
+        assert "no compatible hash or destination mtime" in decision.reason
 
-    def test_size_and_mtime_without_destination_mtime_does_not_match(self, tmp_path):
+    def test_size_and_mtime_without_destination_mtime_fails(self, tmp_path):
         source_path = tmp_path / "source.txt"
         source_path.write_text("same-size")
         source = SourceFile.from_path(source_path, tmp_path)
@@ -156,12 +180,10 @@ class TestComparisonModeHashThenMtime:
             SyncMode.TWO_WAY, comparison_mode=ComparisonMode.SIZE_AND_MTIME
         )
 
-        decision = comparator.compare_files(
-            {"source.txt": source}, {"source.txt": destination}
-        )[0]
-
-        assert decision.action == SyncAction.UPLOAD
-        assert "mtime unavailable" in decision.reason
+        with pytest.raises(ValueError, match="requires destination mtime"):
+            comparator.compare_files(
+                {"source.txt": source}, {"source.txt": destination}
+            )
 
     def test_hash_computation_reads_in_chunks(self, tmp_path, monkeypatch):
         payload = b"x" * (3 * 1024 * 1024)
@@ -541,31 +563,23 @@ class TestComparisonModeMtimeOnly:
         assert decision.action == SyncAction.UPLOAD
 
     def test_no_dest_mtime_fails(self, tmp_path):
-        """MTIME_ONLY: Missing destination mtime should not match."""
-        # Create source file
+        """MTIME_ONLY rejects entries without a destination modification time."""
         source_file = tmp_path / "source.txt"
         source_file.write_text("test content")
-
         source = SourceFile.from_path(source_file, tmp_path)
 
-        # Create mock destination without mtime
         dest_entry = MagicMock()
         dest_entry.id = 1
         dest_entry.hash = "any_hash"
         dest_entry.file_size = 12
-        dest_entry.updated_at = None  # No mtime
+        dest_entry.updated_at = None
         dest = DestinationFile(dest_entry, "source.txt")
-
         comparator = FileComparator(
             SyncMode.TWO_WAY, comparison_mode=ComparisonMode.MTIME_ONLY
         )
 
-        decision = comparator._compare_single_file(
-            "source.txt", source, dest, None, None
-        )
-
-        # Should upload because we can't compare mtime
-        assert decision.action == SyncAction.UPLOAD
+        with pytest.raises(ValueError, match="requires destination mtime"):
+            comparator._compare_single_file("source.txt", source, dest, None, None)
 
 
 class TestComparisonModeHashOnly:
@@ -597,6 +611,28 @@ class TestComparisonModeHashOnly:
 
         assert decision.action == SyncAction.SKIP
         assert "same hash" in decision.reason.lower()
+
+    def test_hash_only_uses_advertised_algorithm(self, tmp_path):
+        source_file = tmp_path / "source.txt"
+        source_file.write_text("test content")
+        source = SourceFile.from_path(source_file, tmp_path)
+        dest_entry = MagicMock()
+        dest_entry.id = 1
+        dest_entry.hash = hashlib.sha256(b"test content").hexdigest()
+        dest_entry.file_size = 12
+        dest_entry.updated_at = "2024-01-01T00:00:00Z"
+        destination = DestinationFile(dest_entry, "source.txt")
+        comparator = FileComparator(
+            SyncMode.TWO_WAY,
+            comparison_mode=ComparisonMode.HASH_ONLY,
+            content_hash_algorithm="sha256",
+        )
+
+        decision = comparator._compare_single_file(
+            "source.txt", source, destination, None, None
+        )
+
+        assert decision.action == SyncAction.SKIP
 
     def test_different_hash_two_way_conflict(self, tmp_path):
         """HASH_ONLY: Different hash in TWO_WAY mode causes CONFLICT."""

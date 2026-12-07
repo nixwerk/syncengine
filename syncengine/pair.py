@@ -34,7 +34,7 @@ class SyncPair:
     """Synchronization mode (how files are synced)"""
 
     alias: Optional[str] = None
-    """Optional alias for easy reference in CLI"""
+    """Optional application-level reference alias"""
 
     disable_source_trash: bool = False
     """If True, deleted source files are permanently deleted
@@ -60,15 +60,28 @@ class SyncPair:
 
     def __post_init__(self) -> None:
         """Validate and normalize sync pair configuration."""
-        # Ensure source is a Path object (runtime coercion when passed as str)
-        # Cast to Any to allow runtime type check without mypy complaining
-        source_value: Any = self.source
-        if not isinstance(source_value, Path):
-            object.__setattr__(self, "source", Path(source_value))
-
-        # Ensure sync_mode is SyncMode enum
-        if isinstance(self.sync_mode, str):
-            self.sync_mode = SyncMode.from_string(self.sync_mode)
+        if not isinstance(self.source, Path):
+            raise TypeError("source must be a Path")
+        if not isinstance(self.destination, str):
+            raise TypeError("destination must be a string")
+        if not isinstance(self.sync_mode, SyncMode):
+            raise TypeError("sync_mode must be a SyncMode")
+        if self.alias is not None and not isinstance(self.alias, str):
+            raise TypeError("alias must be a string or None")
+        if not isinstance(self.disable_source_trash, bool):
+            raise TypeError("disable_source_trash must be a boolean")
+        if not isinstance(self.ignore, list) or not all(
+            isinstance(pattern, str) for pattern in self.ignore
+        ):
+            raise TypeError("ignore must be a list of strings")
+        if not isinstance(self.exclude_dot_files, bool):
+            raise TypeError("exclude_dot_files must be a boolean")
+        if isinstance(self.storage_id, bool) or not isinstance(self.storage_id, int):
+            raise TypeError("storage_id must be an integer")
+        if self.parent_id is not None and (
+            isinstance(self.parent_id, bool) or not isinstance(self.parent_id, int)
+        ):
+            raise TypeError("parent_id must be an integer or None")
 
         # Normalize destination path (remove leading/trailing slashes for consistency)
         # When destination is "/" or empty, files sync directly to destination root.
@@ -80,8 +93,8 @@ class SyncPair:
             self.destination = self.destination.strip("/")
 
     @classmethod
-    def from_dict(cls, data: dict) -> "SyncPair":
-        """Create SyncPair from dictionary (e.g., from JSON config).
+    def from_dict(cls, data: dict[str, Any]) -> "SyncPair":
+        """Create a SyncPair from its canonical dictionary representation.
 
         Args:
             data: Dictionary with sync pair configuration
@@ -90,8 +103,10 @@ class SyncPair:
             SyncPair instance
 
         Raises:
-            ValueError: If required fields are missing or invalid
-
+        Raises:
+            ValueError: If required fields are missing, unknown fields are present,
+                or the sync mode is invalid.
+            TypeError: If a field value has the wrong type.
         Examples:
             >>> data = {
             ...     "source": "/home/user/Documents",
@@ -106,6 +121,21 @@ class SyncPair:
         if missing:
             raise ValueError(f"Missing required fields: {', '.join(missing)}")
 
+        allowed_fields = {
+            "source",
+            "destination",
+            "syncMode",
+            "alias",
+            "disableSourceTrash",
+            "ignore",
+            "excludeDotFiles",
+            "storageId",
+            "parentId",
+        }
+        unknown_fields = set(data) - allowed_fields
+        if unknown_fields:
+            raise ValueError(f"Unknown fields: {', '.join(sorted(unknown_fields))}")
+
         return cls(
             source=Path(data["source"]),
             destination=data["destination"],
@@ -118,7 +148,7 @@ class SyncPair:
             parent_id=data.get("parentId"),
         )
 
-    def to_dict(self) -> dict:
+    def to_dict(self) -> dict[str, Any]:
         """Convert SyncPair to dictionary for JSON serialization.
 
         Returns:
@@ -136,85 +166,6 @@ class SyncPair:
             "storageId": self.storage_id,
             "parentId": self.parent_id,
         }
-
-    @classmethod
-    def parse_literal(
-        cls, literal: str, default_mode: Optional[SyncMode] = None
-    ) -> "SyncPair":
-        """Parse a literal sync pair string.
-
-        Supports various formats:
-        - /source:/destination                     # Two-way (default)
-        - /source:twoWay:/destination              # Explicit mode
-        - /source:tw:/destination                  # Abbreviated mode
-        - /source:sourceToDestination:/destination # Full mode name
-
-        On Windows, also supports:
-        - C:/source:mode:/destination              # Windows path with mode
-        - C:/source:/destination                   # Windows path without mode
-
-        Args:
-            literal: Literal sync pair string
-            default_mode: Default sync mode if not specified (defaults to TWO_WAY)
-
-        Returns:
-            SyncPair instance
-
-        Raises:
-            ValueError: If literal format is invalid
-
-        Examples:
-            >>> pair = SyncPair.parse_literal("/home/user/docs:/Documents")
-            >>> pair.sync_mode.name
-            'TWO_WAY'
-            >>> pair = SyncPair.parse_literal("/home/user/docs:std:/Documents")
-            >>> pair.sync_mode.name
-            'SOURCE_TO_DESTINATION'
-        """
-        import re
-
-        if default_mode is None:
-            default_mode = SyncMode.TWO_WAY
-
-        # Handle Windows drive letters (e.g., C:, D:)
-        # If path starts with a drive letter, split only on colons after the drive
-        windows_drive_match = re.match(r"^([A-Za-z]:)", literal)
-        if windows_drive_match:
-            drive = windows_drive_match.group(1)
-            rest_of_literal = literal[len(drive) :]
-            parts = rest_of_literal.split(":")
-            # Prepend the drive to the first part
-            if parts:
-                parts[0] = drive + parts[0]
-        else:
-            parts = literal.split(":")
-
-        if len(parts) == 2:
-            # Format: /source:/destination (default mode)
-            source, destination = parts
-            sync_mode = default_mode
-        elif len(parts) == 3:
-            # Format: /source:mode:/destination
-            source, mode_str, destination = parts
-            sync_mode = SyncMode.from_string(mode_str)
-        else:
-            raise ValueError(
-                f"Invalid sync pair literal: {literal}. "
-                "Expected format: '/source:/destination' or '/source:mode:/destination'"
-            )
-
-        # Validate paths are not empty
-        if not source or not destination:
-            raise ValueError(
-                f"Invalid sync pair literal: {literal}. "
-                "Source and destination paths cannot be empty"
-            )
-
-        return cls(
-            source=Path(source),
-            destination=destination,
-            sync_mode=sync_mode,
-        )
 
     def __str__(self) -> str:
         """String representation of sync pair.

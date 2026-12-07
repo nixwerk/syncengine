@@ -15,7 +15,11 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from syncengine.protocols import FileEntriesManagerProtocol, FileEntryProtocol
+from syncengine.protocols import (
+    FileEntriesManagerProtocol,
+    FileEntryProtocol,
+    StorageCapabilities,
+)
 
 
 class LocalFileEntry:
@@ -38,6 +42,11 @@ class LocalFileEntry:
     def id(self) -> int:
         """Unique identifier for the file entry."""
         return self._id
+
+    @property
+    def download_id(self) -> str:
+        """Opaque address used to download this entry."""
+        return f"local-download:{self._id}"
 
     @property
     def type(self) -> str:
@@ -86,6 +95,13 @@ class LocalStorageClient:
         self.storage_root.mkdir(parents=True, exist_ok=True)
         self._next_id = 1
         self._id_map: dict[str, int] = {}  # path -> id mapping
+        self.capabilities = StorageCapabilities(
+            content_hash=True,
+            content_hash_algorithm="md5",
+            modification_time=True,
+            stable_entry_id=True,
+            move=True,
+        )
 
     def _get_id(self, path: str) -> int:
         """Get or create an ID for a path."""
@@ -130,48 +146,40 @@ class LocalStorageClient:
 
     def download_file(
         self,
-        file_id: str,
+        download_id: str,
         output_path: Path,
         progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Path:
-        """Download a file from simulated cloud storage.
+        """Download a file using its opaque download identifier.
 
         Args:
-            file_id: File identifier to download. This should be the hash
-                from FileEntry.hash, which is the MD5 hash of the file content.
-            output_path: Local path where file should be saved
-            progress_callback: Progress callback
+            download_id: Opaque address exposed by the file entry.
+            output_path: Local path where the file should be saved.
+            progress_callback: Optional download progress callback.
 
         Returns:
-            Path where file was saved
+            Path where the file was saved.
         """
-        # Try to find file by hash first (new behavior)
-        file_path = None
-        for path, _ in self._id_map.items():
-            candidate_path = self.storage_root / path
-            if candidate_path.exists() and candidate_path.is_file():
-                # Compute hash of this file
-                with open(candidate_path, "rb") as f:
-                    file_hash = hashlib.md5(f.read()).hexdigest()
-                if file_hash == file_id:
-                    file_path = candidate_path
-                    break
-
-        # Fall back to ID-based lookup for backward compatibility
-        if file_path is None:
+        prefix = "local-download:"
+        if download_id.startswith(prefix):
             try:
-                entry_id = int(file_id)
-                for path, eid in self._id_map.items():
-                    if eid == entry_id:
-                        file_path = self.storage_root / path
-                        break
+                entry_id = int(download_id[len(prefix) :])
             except ValueError:
-                # file_id is not an integer, hash lookup failed above
-                pass
+                entry_id = None
+        else:
+            entry_id = None
 
-        if not file_path or not file_path.exists() or not file_path.is_file():
+        file_path = next(
+            (
+                self.storage_root / path
+                for path, candidate_id in self._id_map.items()
+                if candidate_id == entry_id and (self.storage_root / path).is_file()
+            ),
+            None,
+        )
+        if file_path is None:
             raise FileNotFoundError(
-                f"No file with identifier {file_id} found in storage"
+                f"No file with download identifier {download_id} found in storage"
             )
 
         output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -357,6 +365,13 @@ class NoHashNoMtimeStorageClient(LocalStorageClient):
             storage_root: Root directory that simulates cloud storage
         """
         super().__init__(storage_root)
+        self.capabilities = StorageCapabilities(
+            content_hash=False,
+            content_hash_algorithm=None,
+            modification_time=False,
+            stable_entry_id=True,
+            move=True,
+        )
         print("[INFO] Using NoHashNoMtimeStorageClient (simulates encrypted vault)")
         print("       - No content hash available (encrypted)")
         print("       - No original mtime (upload time only)")

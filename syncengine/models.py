@@ -158,24 +158,16 @@ class SyncConfig:
         local_trash_dir_name: Name of local trash directory
         state_dir_name: Name of state directory under ~/.config/
         app_name: Application name (used in paths and logging)
-        verify_operations: If True, rescan files after sync to verify
-            uploads/downloads succeeded. This is slower but catches failed
-            operations. (default: True for safety)
         comparison_mode: Strategy for comparing files to determine if they
             need syncing. See ComparisonMode enum for available options.
             (default: HASH_THEN_MTIME for backward compatibility)
-        supported_comparison_modes: List of comparison modes this adapter
-            supports. If None, all modes are assumed supported. Used for
-            validation and user guidance.
     """
 
     ignore_file_name: str = ".syncignore"
     local_trash_dir_name: str = ".syncengine.trash.source"
     state_dir_name: Optional[str] = None
     app_name: str = "syncengine"
-    verify_operations: bool = True
     comparison_mode: ComparisonMode = ComparisonMode.HASH_THEN_MTIME
-    supported_comparison_modes: Optional[list[ComparisonMode]] = None
 
     def __post_init__(self) -> None:
         """Validate configuration."""
@@ -189,12 +181,3 @@ class SyncConfig:
             self.state_dir_name = self.app_name
         if not self.state_dir_name:
             raise ValueError("state_dir_name cannot be empty")
-
-        # Validate comparison mode is supported if modes are restricted
-        if self.supported_comparison_modes is not None:
-            if self.comparison_mode not in self.supported_comparison_modes:
-                supported_names = [m.value for m in self.supported_comparison_modes]
-                raise ValueError(
-                    f"Comparison mode '{self.comparison_mode.value}' not supported. "
-                    f"Supported modes: {', '.join(supported_names)}"
-                )

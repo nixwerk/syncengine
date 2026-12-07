@@ -8,16 +8,20 @@ from typing import TYPE_CHECKING, Optional
 
 from .models import ComparisonMode
 from .modes import SyncMode
-from .scanner import DestinationFile, SourceFile
-from .state import DestinationTree, SourceTree
+from .scanner import DestinationFile, SourceFile, SourceIdentity
+from .state import DestinationTree, SourceItemState, SourceTree
 
 
-def _compute_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
-    digest = hashlib.md5(usedforsecurity=False)
+def _compute_hash(path: Path, algorithm: str, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.new(algorithm, usedforsecurity=False)
     with path.open("rb") as stream:
         for chunk in iter(lambda: stream.read(chunk_size), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def _compute_md5(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    return _compute_hash(path, "md5", chunk_size)
 
 
 if TYPE_CHECKING:
@@ -102,6 +106,10 @@ class FileComparator:
         initial_sync_preference: Optional["InitialSyncPreference"] = None,
         comparison_mode: ComparisonMode = ComparisonMode.HASH_THEN_MTIME,
         force_upload_paths: Optional[set[str]] = None,
+        supports_stable_entry_id: bool = True,
+        supports_move: bool = True,
+        supports_modification_time: bool = True,
+        content_hash_algorithm: Optional[str] = "md5",
     ):
         """Initialize file comparator.
 
@@ -136,9 +144,13 @@ class FileComparator:
         self.force_download = force_download
         self.is_initial_sync = is_initial_sync
         self.initial_sync_preference = initial_sync_preference
+        self.supports_stable_entry_id = supports_stable_entry_id
+        self.supports_move = supports_move
+        self.supports_modification_time = supports_modification_time
+        self.content_hash_algorithm = content_hash_algorithm
 
         # Track detected renames to avoid processing them twice
-        self._source_renames: dict[int, str] = {}  # file_id -> new_path
+        self._source_renames: dict[SourceIdentity, tuple[str, str]] = {}
         self._destination_renames: dict[int, str] = {}  # id -> new_path
         self._handled_rename_old_paths: set[str] = set()
 
@@ -180,6 +192,27 @@ class FileComparator:
 
         return decisions
 
+    def compare_file(
+        self,
+        path: str,
+        source_file: Optional[SourceFile],
+        destination_file: Optional[DestinationFile],
+    ) -> SyncDecision:
+        """Compare one path without snapshot-wide rename detection."""
+        return self._compare_single_file(path, source_file, destination_file)
+
+    @staticmethod
+    def _source_identity_matches(
+        previous: SourceItemState, current: SourceFile
+    ) -> bool:
+        """Require matching birth time or unchanged metadata when unavailable."""
+        if previous.creation_time is not None or current.creation_time is not None:
+            return (
+                previous.creation_time is not None
+                and previous.creation_time == current.creation_time
+            )
+        return previous.size == current.size and previous.mtime == current.mtime
+
     def _detect_renames(
         self,
         source_files: dict[str, SourceFile],
@@ -187,36 +220,50 @@ class FileComparator:
     ) -> None:
         """Detect renames by comparing current files with previous state.
 
-        A rename is detected when:
-        - Source: A file_id exists in the previous source tree at path A,
-                 but now exists at path B in current source files
-        - Destination: An id exists in the previous destination tree at path A,
-                      but now exists at path B in current destination files
+        Source renames require unique device/inode identities. Birth time must
+        match when available; otherwise size and modification time must be
+        unchanged. Duplicate hard-link identities, reused inodes with changed
+        birth time, and identities with changed fallback metadata are not
+        inferred.
+        Destination renames use stable entry IDs.
 
         Args:
             source_files: Current source files
             destination_files: Current destination files
         """
-        # Detect source renames (same file_id, different path)
+        # Detect source renames only for unique, matching filesystem identities.
         if self.previous_source_tree:
-            # Build current file_id -> path mapping
-            current_source_by_file_id = {
-                f.file_id: f.relative_path for f in source_files.values()
-            }
+            previous_by_device_and_id: dict[tuple[int, int], list[SourceItemState]] = {}
+            for previous in self.previous_source_tree.tree.values():
+                identity = (previous.device_id, previous.file_id)
+                previous_by_device_and_id.setdefault(identity, []).append(previous)
 
-            for (
-                file_id,
-                prev_source_state,
-            ) in self.previous_source_tree.file_ids.items():
-                if file_id in current_source_by_file_id:
-                    current_path = current_source_by_file_id[file_id]
-                    prev_path = prev_source_state.path
-                    if current_path != prev_path:
-                        # Source rename detected!
-                        self._source_renames[file_id] = current_path
+            current_by_device_and_id: dict[tuple[int, int], list[SourceFile]] = {}
+            for current in source_files.values():
+                identity = (current.device_id, current.file_id)
+                current_by_device_and_id.setdefault(identity, []).append(current)
 
+            for identity, previous_files in previous_by_device_and_id.items():
+                current_files = current_by_device_and_id.get(identity, [])
+                if (
+                    identity[1] == 0
+                    or len(previous_files) != 1
+                    or len(current_files) != 1
+                ):
+                    continue
+
+                previous = previous_files[0]
+                current = current_files[0]
+                if (
+                    previous.path != current.relative_path
+                    and self._source_identity_matches(previous, current)
+                ):
+                    self._source_renames[current.identity] = (
+                        previous.path,
+                        current.relative_path,
+                    )
         # Detect destination renames (same id, different path)
-        if self.previous_destination_tree:
+        if self.previous_destination_tree and self.supports_stable_entry_id:
             # Build current id -> path mapping
             current_dest_by_id = {
                 f.id: f.relative_path for f in destination_files.values()
@@ -251,9 +298,9 @@ class FileComparator:
                     f"Different sizes ({source_file.size} vs {destination_file.size})",
                 )
             if destination_file.mtime is None:
-                return (
-                    False,
-                    "Cannot verify identical files: destination mtime unavailable",
+                raise ValueError(
+                    "SIZE_AND_MTIME mode requires destination mtime for "
+                    f"{source_file.path}"
                 )
             if abs(source_file.mtime - destination_file.mtime) < 2:
                 return True, "Files are identical (same size and mtime)"
@@ -261,7 +308,9 @@ class FileComparator:
 
         if self.comparison_mode == ComparisonMode.MTIME_ONLY:
             if destination_file.mtime is None:
-                return False, "Cannot compare (no destination mtime)"
+                raise ValueError(
+                    f"MTIME_ONLY mode requires destination mtime for {source_file.path}"
+                )
             if abs(source_file.mtime - destination_file.mtime) < 2:
                 return True, "Files are identical (same mtime)"
             return False, "Different modification times"
@@ -271,8 +320,12 @@ class FileComparator:
                 raise ValueError(
                     f"HASH_ONLY mode requires destination hash for {source_file.path}"
                 )
+            if not self.content_hash_algorithm:
+                raise ValueError("HASH_ONLY mode requires a content hash algorithm")
             try:
-                source_hash = _compute_md5(source_file.path)
+                source_hash = _compute_hash(
+                    source_file.path, self.content_hash_algorithm
+                )
             except OSError as error:
                 return False, f"Cannot read source file: {error}"
             if source_hash == destination_file.hash:
@@ -285,19 +338,21 @@ class FileComparator:
                 f"Different sizes ({source_file.size} vs {destination_file.size})",
             )
 
-        if destination_file.hash:
+        if destination_file.hash and self.content_hash_algorithm:
             try:
-                source_hash = _compute_md5(source_file.path)
+                source_hash = _compute_hash(
+                    source_file.path, self.content_hash_algorithm
+                )
             except OSError as error:
                 return False, f"Cannot read source file: {error}"
             if source_hash != destination_file.hash:
                 return False, "Content differs (hash mismatch)"
             return True, "Files are identical (same size and hash)"
 
-        if destination_file.mtime is None:
+        if not self.supports_modification_time or destination_file.mtime is None:
             return (
                 False,
-                "Cannot verify content: destination has neither hash nor mtime",
+                "Cannot verify content: no compatible hash or destination mtime",
             )
         if abs(source_file.mtime - destination_file.mtime) < 2:
             return True, "Files are identical (same size and mtime)"
@@ -381,7 +436,7 @@ class FileComparator:
                     relative_path=path,
                 )
             # Check hash if sizes match
-            if destination_file.hash:
+            if destination_file.hash and self.content_hash_algorithm:
                 if not self._files_match_by_hash(source_file, destination_file):
                     return SyncDecision(
                         action=SyncAction.DOWNLOAD,
@@ -402,7 +457,7 @@ class FileComparator:
                     relative_path=path,
                 )
             # Check hash if sizes match
-            if destination_file.hash:
+            if destination_file.hash and self.content_hash_algorithm:
                 if not self._files_match_by_hash(source_file, destination_file):
                     return SyncDecision(
                         action=SyncAction.UPLOAD,
@@ -419,10 +474,13 @@ class FileComparator:
         self, source_file: SourceFile, destination_file: DestinationFile
     ) -> bool:
         """Check if source and destination content hashes match."""
-        if not destination_file.hash:
+        if not destination_file.hash or not self.content_hash_algorithm:
             return False
         try:
-            return _compute_md5(source_file.path) == destination_file.hash
+            return (
+                _compute_hash(source_file.path, self.content_hash_algorithm)
+                == destination_file.hash
+            )
         except OSError:
             return False
 
@@ -488,6 +546,9 @@ class FileComparator:
         if self.comparison_mode in (
             ComparisonMode.SIZE_ONLY,
             ComparisonMode.HASH_ONLY,
+        ) or (
+            self.comparison_mode == ComparisonMode.HASH_THEN_MTIME
+            and not self.supports_modification_time
         ):
             # These modes are chosen when mtime is UNRELIABLE
             # (e.g., encrypted vault where mtime = upload time, not file mtime)
@@ -631,29 +692,24 @@ class FileComparator:
             source_files: All current source files
             destination_files: All current destination files
         """
-        # Check if this is a source rename that needs to be propagated to destination
+        source_rename = self._source_renames.get(source_file.identity)
         if (
             self.sync_mode == SyncMode.TWO_WAY
-            and source_file.file_id in self._source_renames
-            and self.previous_source_tree
+            and self.supports_move
+            and source_rename is not None
         ):
-            prev_state = self.previous_source_tree.get_by_file_id(source_file.file_id)
-            if prev_state and prev_state.path != path:
-                old_path = prev_state.path
-                # Check if old path still exists in destination
-                if old_path in destination_files:
-                    # Mark old path as handled
-                    self._handled_rename_old_paths.add(old_path)
-                    return SyncDecision(
-                        action=SyncAction.RENAME_DESTINATION,
-                        reason=f"Source file renamed from '{old_path}' to '{path}'",
-                        source_file=source_file,
-                        destination_file=destination_files[old_path],
-                        relative_path=path,
-                        old_path=old_path,
-                        new_path=path,
-                    )
-
+            old_path, new_path = source_rename
+            if new_path == path and old_path in destination_files:
+                self._handled_rename_old_paths.add(old_path)
+                return SyncDecision(
+                    action=SyncAction.RENAME_DESTINATION,
+                    reason=f"Source file renamed from '{old_path}' to '{path}'",
+                    source_file=source_file,
+                    destination_file=destination_files[old_path],
+                    relative_path=path,
+                    old_path=old_path,
+                    new_path=path,
+                )
         # Apply initial sync preference for TWO_WAY mode on first sync
         if (
             self.sync_mode == SyncMode.TWO_WAY

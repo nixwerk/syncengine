@@ -6,7 +6,7 @@ from syncengine.constants import (
     DEFAULT_IGNORE_FILE_NAME as IGNORE_FILE_NAME,
 )
 from syncengine.constants import (
-    DEFAULT_LOCAL_TRASH_DIR_NAME as LOCAL_TRASH_DIR_NAME,
+    DEFAULT_SOURCE_TRASH_DIR_NAME as SOURCE_TRASH_DIR_NAME,
 )
 from syncengine.ignore import (
     IgnoreFileManager,
@@ -220,16 +220,16 @@ class TestDefaultIgnorePatterns:
         manager = IgnoreFileManager()
         # Default patterns should be loaded (just the local trash dir)
         assert len(manager.rules) == 1
-        assert manager.rules[0].pattern == LOCAL_TRASH_DIR_NAME
+        assert manager.rules[0].pattern == SOURCE_TRASH_DIR_NAME
 
     def test_local_trash_dir_ignored_by_default(self):
         """Test that .trash.local is ignored by default."""
         manager = IgnoreFileManager()
         # The trash directory itself should be ignored
-        assert manager.is_ignored(LOCAL_TRASH_DIR_NAME, is_dir=True)
+        assert manager.is_ignored(SOURCE_TRASH_DIR_NAME, is_dir=True)
         # Files inside the trash directory should be ignored
-        assert manager.is_ignored(f"{LOCAL_TRASH_DIR_NAME}/file.txt")
-        assert manager.is_ignored(f"{LOCAL_TRASH_DIR_NAME}/subdir/file.txt")
+        assert manager.is_ignored(f"{SOURCE_TRASH_DIR_NAME}/file.txt")
+        assert manager.is_ignored(f"{SOURCE_TRASH_DIR_NAME}/subdir/file.txt")
 
     def test_local_trash_dir_ignored_in_scanner(self, tmp_path: Path):
         """Test that DirectoryScanner ignores the local trash directory."""
@@ -237,7 +237,7 @@ class TestDefaultIgnorePatterns:
         (tmp_path / "file.txt").write_text("content")
 
         # Create local trash directory with files
-        trash_dir = tmp_path / LOCAL_TRASH_DIR_NAME
+        trash_dir = tmp_path / SOURCE_TRASH_DIR_NAME
         trash_dir.mkdir()
         (trash_dir / "deleted_file.txt").write_text("deleted content")
         timestamped = trash_dir / "20240101_120000"
@@ -250,9 +250,9 @@ class TestDefaultIgnorePatterns:
 
         paths = [f.relative_path for f in files]
         assert "file.txt" in paths
-        assert LOCAL_TRASH_DIR_NAME not in paths
+        assert SOURCE_TRASH_DIR_NAME not in paths
         # No files from trash directory should be included
-        assert not any(LOCAL_TRASH_DIR_NAME in p for p in paths)
+        assert not any(SOURCE_TRASH_DIR_NAME in p for p in paths)
 
 
 class TestLoadIgnoreFile:

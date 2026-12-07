@@ -36,57 +36,12 @@ class SyncMode(str, Enum):
 
     @classmethod
     def from_string(cls, value: str) -> "SyncMode":
-        """Parse a sync mode from its name, abbreviation, or legacy alias.
-
-        Supported aliases are ``tw``, ``std``, ``sb``, ``dts``, ``db``,
-        ``ltc``, ``lb``, ``ctl``, ``cb``, ``localToCloud``, ``cloudToLocal``,
-        ``localBackup``, and ``cloudBackup``.
-
-        Examples:
-            >>> SyncMode.from_string("twoWay").name
-            'TWO_WAY'
-            >>> SyncMode.from_string("localToCloud").name
-            'SOURCE_TO_DESTINATION'
-            >>> SyncMode.from_string("tw").name
-            'TWO_WAY'
-
-        Raises:
-            ValueError: If the value is not a supported mode or alias.
-        """
-        # Map of abbreviations and legacy aliases to full names
-        abbreviations = {
-            # Short abbreviations
-            "tw": "twoWay",
-            "std": "sourceToDestination",
-            "sb": "sourceBackup",
-            "dts": "destinationToSource",
-            "db": "destinationBackup",
-            # Legacy pydrime CLI aliases (user-friendly names)
-            "localtocloud": "sourceToDestination",
-            "cloudtolocal": "destinationToSource",
-            "localbackup": "sourceBackup",
-            "cloudbackup": "destinationBackup",
-            # Legacy Short abbreviations
-            "ltc": "sourceToDestination",
-            "lb": "sourceBackup",
-            "ctl": "destinationToSource",
-            "cb": "destinationBackup",
-        }
-
-        # Normalize input
-        normalized = value.lower()
-
-        # Check if it's an abbreviation
-        if normalized in abbreviations:
-            value = abbreviations[normalized]
-
-        # Try to find matching enum value (case-insensitive)
+        """Parse a canonical sync mode value case-insensitively."""
         for mode in cls:
             if mode.value.lower() == value.lower():
                 return mode
 
-        # If no match found, raise error with helpful message
-        valid_values = [m.value for m in cls] + list(abbreviations.keys())
+        valid_values = [mode.value for mode in cls]
         raise ValueError(
             f"Invalid sync mode: {value}. Valid values are: {', '.join(valid_values)}"
         )
@@ -183,6 +138,7 @@ class InitialSyncPreference(str, Enum):
             ValueError: If preference string is not recognized
 
         Examples:
+            >>> from syncengine.modes import InitialSyncPreference
             >>> InitialSyncPreference.from_string("merge").name
             'MERGE'
             >>> InitialSyncPreference.from_string("source_wins").name

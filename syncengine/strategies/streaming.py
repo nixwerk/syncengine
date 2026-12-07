@@ -34,7 +34,7 @@ class StreamingSyncStrategy:
         force_download = options.force_download
         initial_sync_preference = options.initial_sync_preference
         force_upload_paths = set(options.force_upload_paths)
-        state_manager = context.state_manager
+        state_manager = context.state_repository
         scanner = context.scanner
         start_time = time.time()
         logger.debug(f"Starting streaming sync at {start_time:.2f}")
@@ -51,7 +51,7 @@ class StreamingSyncStrategy:
                 pair.source, pair.destination, pair.storage_id
             )
             if state:
-                previous_synced_files = state.synced_files
+                previous_synced_files = state.get_synced_paths()
                 previous_local_tree = state.source_tree
                 previous_remote_tree = state.destination_tree
                 logger.debug(
@@ -66,7 +66,7 @@ class StreamingSyncStrategy:
                 logger.debug("No previous sync state - this is an initial sync")
 
         # Step 1: Scan local files if needed
-        source_scan_result = engine._scan_local_files_streaming(
+        source_scan_result = context.scanner_service.scan_local_files(
             pair,
             use_progress=sync_progress_tracker is None,
             scanner=scanner,
@@ -137,7 +137,7 @@ class StreamingSyncStrategy:
                 )
 
         # Track statistics
-        stats = engine._create_empty_stats()
+        stats = context.reporter.create_empty_stats()
 
         # Track which remote files we've seen (for delete detection)
         seen_remote_paths: set[str] = set()
@@ -150,7 +150,7 @@ class StreamingSyncStrategy:
         synced_remote_file_map: dict[str, DestinationFile] = {}
 
         # Step 2: Process remote files in batches
-        engine._process_remote_batches_streaming(
+        context.execution.process_remote_batches_streaming(
             pair=pair,
             scanner=scanner,
             local_file_map=local_file_map,
@@ -177,7 +177,7 @@ class StreamingSyncStrategy:
         )
 
         # Step 3: Handle local-only files (files that don't exist remotely)
-        engine._process_local_only_files_streaming(
+        context.execution.process_local_only_files_streaming(
             pair=pair,
             local_files=local_files,
             seen_remote_paths=seen_remote_paths,
@@ -202,7 +202,9 @@ class StreamingSyncStrategy:
             # If uploads happened, rescan remote to get uploaded file metadata
             # This is needed to populate destination_tree for verification
             if stats["uploads"] > 0 and synced_remote_file_map is not None:
-                remote_scan_after_sync = engine._scan_remote_with_health(pair)
+                remote_scan_after_sync = engine.remote_tree_service.scan_pair(
+                    pair, scanner, engine.spinner_factory
+                )
                 remote_files_after = remote_scan_after_sync.files
                 destination_scan_complete = remote_scan_after_sync.complete
                 for remote_file in remote_files_after:
@@ -221,7 +223,6 @@ class StreamingSyncStrategy:
                 state_manager.save_state(
                     pair.source,
                     pair.destination,
-                    synced_files=synced_files,
                     source_tree=local_tree,
                     destination_tree=remote_tree,
                     storage_id=pair.storage_id,
@@ -239,6 +240,6 @@ class StreamingSyncStrategy:
 
         # Step 5: Display summary
         if not engine.output.quiet:
-            engine._display_summary(stats, dry_run=False)
+            context.reporter.display_summary(stats, dry_run=False)
 
         return SyncResult.from_statistics(stats)

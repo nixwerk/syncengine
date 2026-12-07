@@ -5,15 +5,12 @@ from __future__ import annotations
 import logging
 from typing import TYPE_CHECKING
 
-from ..comparator import FileComparator, SyncAction
+from ..comparator import SyncAction
 from ..modes import SyncMode
+from ..planner import SyncPlanOptions
 from ..results import OperationResult, OperationStatus, SyncResult
 from ..run_context import SyncRunContext
-from ..state import (
-    build_destination_tree_from_files,
-    build_source_tree_from_files,
-    validate_state_against_current_files,
-)
+from ..state import build_destination_tree_from_files, build_source_tree_from_files
 
 if TYPE_CHECKING:
     from ..engine import SyncEngine
@@ -38,7 +35,7 @@ class TraditionalSyncStrategy:
         initial_sync_preference = options.initial_sync_preference
         user_set_preference = context.user_set_initial_sync_preference
         force_upload_paths = set(options.force_upload_paths)
-        state_manager = context.state_manager
+        state_manager = context.state_repository
         scanner = context.scanner
         # Load previous sync state for TWO_WAY mode (for deletion and rename detection)
         previous_synced_files: set[str] = set()
@@ -52,7 +49,7 @@ class TraditionalSyncStrategy:
                 pair.source, pair.destination, pair.storage_id
             )
             if state:
-                previous_synced_files = state.synced_files
+                previous_synced_files = state.get_synced_paths()
                 previous_local_tree = state.source_tree
                 previous_remote_tree = state.destination_tree
                 logger.debug(
@@ -73,7 +70,9 @@ class TraditionalSyncStrategy:
             local_files = source_scan_result.files
             logger.debug(f"Found {len(local_files)} local file(s)")
 
-            destination_scan_result = engine._scan_remote_with_health(pair)
+            destination_scan_result = engine.remote_tree_service.scan_pair(
+                pair, scanner, engine.spinner_factory
+            )
             remote_files = destination_scan_result.files
             logger.debug(f"Found {len(remote_files)} remote file(s)")
         else:
@@ -87,7 +86,9 @@ class TraditionalSyncStrategy:
                 )
 
                 task = progress.add_task("Scanning remote directory...", total=None)
-                destination_scan_result = engine._scan_remote_with_health(pair)
+                destination_scan_result = engine.remote_tree_service.scan_pair(
+                    pair, scanner, engine.spinner_factory
+                )
                 remote_files = destination_scan_result.files
                 progress.update(
                     task, description=f"Found {len(remote_files)} remote file(s)"
@@ -97,52 +98,42 @@ class TraditionalSyncStrategy:
         remote_file_map = {f.relative_path: f for f in remote_files}
 
         # Check for risky initial sync patterns and warn user
-        engine._check_initial_sync_risks(
+        context.reporter.check_initial_sync_risks(
             pair, local_files, remote_files, is_initial_sync, user_set_preference
         )
 
-        # Validate state against current files (if state was loaded)
-        if (
-            pair.sync_mode == SyncMode.TWO_WAY
-            and state
-            and source_scan_result.complete
-            and destination_scan_result.complete
-        ):
-            validated_synced_files = validate_state_against_current_files(
-                state, local_file_map, remote_file_map
-            )
-            # Replace previous_synced_files with validated set
-            previous_synced_files = validated_synced_files
-
         # Step 2: Compare files and determine actions (with rename detection)
-        comparator = FileComparator(
-            pair.sync_mode,
-            previous_synced_files,
-            previous_local_tree,
-            previous_remote_tree,
-            force_upload,
-            force_download,
-            is_initial_sync,
-            initial_sync_preference,
-            comparison_mode=engine.config.comparison_mode,
-            force_upload_paths=force_upload_paths,
+        decisions = context.planner.plan_files(
+            local_file_map,
+            remote_file_map,
+            SyncPlanOptions(
+                sync_mode=pair.sync_mode,
+                previous_synced_files=previous_synced_files,
+                previous_source_tree=previous_local_tree,
+                previous_destination_tree=previous_remote_tree,
+                force_upload=force_upload,
+                force_download=force_download,
+                is_initial_sync=is_initial_sync,
+                initial_sync_preference=initial_sync_preference,
+                force_upload_paths=force_upload_paths,
+            ),
         )
-        context.comparator = comparator
-        decisions = comparator.compare_files(local_file_map, remote_file_map)
-        decisions, suppressed_decisions = engine._filter_incomplete_scan_decisions(
-            decisions, source_scan_result.complete, destination_scan_result.complete
+        decisions, suppressed_decisions = (
+            context.reporter.filter_incomplete_scan_decisions(
+                decisions, source_scan_result.complete, destination_scan_result.complete
+            )
         )
 
         # Step 3: Display plan
-        stats = engine._categorize_decisions(decisions)
+        stats = context.reporter.categorize_decisions(decisions)
         stats["skips"] += len(suppressed_decisions)
-        engine._display_sync_plan(stats, decisions, dry_run)
+        context.reporter.display_sync_plan(stats, decisions, dry_run)
 
         # Step 4: Handle conflicts if any
         if stats["conflicts"] > 0 and not dry_run:
-            decisions = engine._handle_conflicts(decisions)
+            decisions = context.reporter.handle_conflicts(decisions)
             # Recalculate stats after conflict resolution
-            stats = engine._categorize_decisions(decisions)
+            stats = context.reporter.categorize_decisions(decisions)
             stats["skips"] += len(suppressed_decisions)
 
         # Step 5: Execute actions
@@ -155,7 +146,7 @@ class TraditionalSyncStrategy:
             stats = execution_result.to_dict()
 
         if not dry_run:
-            execution_result = engine._execute_decisions(
+            execution_result = context.execution.execute_decisions(
                 decisions,
                 pair,
                 chunk_size,
@@ -174,14 +165,14 @@ class TraditionalSyncStrategy:
             state_scan_complete = (
                 source_scan_result.complete and destination_scan_result.complete
             )
-            if pair.sync_mode == SyncMode.TWO_WAY and state_scan_complete:
+            if pair.sync_mode == SyncMode.TWO_WAY:
                 # After sync, the synced files are those that exist in both
                 # locations. This includes: files that already existed, newly
                 # uploaded, newly downloaded.
                 # But excludes: deleted files (both local and remote deletions)
                 # and FAILED operations (uploads/downloads that threw exceptions)
 
-                if engine.config.verify_operations:
+                if state_scan_complete:
                     # SAFE MODE: Rescan and verify that operations actually
                     # succeeded
                     # Build full tree state for v2 format
@@ -194,7 +185,9 @@ class TraditionalSyncStrategy:
 
                     # Similarly, rescan remote files AFTER uploads to verify
                     # they succeeded. This allows us to detect failed uploads.
-                    remote_scan_after_sync = engine._scan_remote_with_health(pair)
+                    remote_scan_after_sync = engine.remote_tree_service.scan_pair(
+                        pair, scanner, engine.spinner_factory
+                    )
                     remote_files_after_sync = remote_scan_after_sync.files
                     state_scan_complete = (
                         local_scan_after_sync.complete
@@ -313,8 +306,7 @@ class TraditionalSyncStrategy:
                     local_tree = build_source_tree_from_files(synced_local_files)
                     remote_tree = build_destination_tree_from_files(synced_remote_files)
                 else:
-                    # FAST MODE: Assume operations succeeded without verification
-                    # This is the old behavior - faster but less safe
+                    # No state is saved from an incomplete pre-sync snapshot.
                     current_synced_files = {
                         decision.relative_path
                         for decision in decisions
@@ -328,7 +320,6 @@ class TraditionalSyncStrategy:
                     state_manager.save_state(
                         pair.source,
                         pair.destination,
-                        synced_files=current_synced_files,
                         source_tree=local_tree,
                         destination_tree=remote_tree,
                         storage_id=pair.storage_id,
@@ -345,6 +336,6 @@ class TraditionalSyncStrategy:
 
         # Step 6: Display summary
         if not engine.output.quiet:
-            engine._display_summary(stats, dry_run)
+            context.reporter.display_summary(stats, dry_run)
 
         return execution_result

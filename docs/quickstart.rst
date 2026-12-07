@@ -72,7 +72,6 @@ Pass shared behavior through :class:`~syncengine.SyncConfig` when constructing t
    config = SyncConfig(
        app_name="my-app",
        comparison_mode=ComparisonMode.HASH_THEN_MTIME,
-       verify_operations=True,
    )
    engine = SyncEngine(
        client=storage_client,
@@ -104,7 +103,10 @@ Progress reporting
    tracker = SyncProgressTracker(callback=lambda event: print(event.event, event.file_path))
    stats = engine.sync_pair(pair, sync_progress_tracker=tracker)
 
-The ``sync_pair()`` result remains a dictionary with operation counts such as ``uploads``, ``downloads``, ``deletes_local``, ``deletes_remote``, ``skips``, ``errors``, and ``cancelled``.
+The ``sync_pair()`` result is a :class:`~syncengine.SyncResult`. Read counters as
+attributes, such as ``result.uploads``, or with read-only mapping access, such as
+``result["uploads"]``. Call ``result.to_dict()`` when a mutable dictionary is
+needed. Complete ``TWO_WAY`` state snapshots are verified before saving.
 
 Next steps
 ----------
@@ -112,3 +114,4 @@ Next steps
 * :doc:`sync_modes` explains comparison and mode behavior.
 * :doc:`protocols` describes storage adapter requirements.
 * :doc:`api_reference` documents the supported public API.
+* :doc:`migration_0_4` lists the breaking API, configuration, state, and adapter changes.

@@ -1,13 +1,18 @@
 """Unit tests for sync state management."""
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
+
+import pytest
 
 from syncengine.state import (
     DestinationItemState,
     DestinationTree,
     SourceItemState,
     SourceTree,
+    StateFormatError,
     SyncState,
     SyncStateManager,
     build_destination_tree_from_files,
@@ -54,6 +59,7 @@ class TestSourceItemState:
             mtime=1234567890.0,
             file_id=99999,
             creation_time=1234567800.0,
+            device_id=23,
         )
         d = item.to_dict()
         assert d["path"] == "test.txt"
@@ -62,6 +68,7 @@ class TestSourceItemState:
         assert d["file_id"] == 99999
         assert d["item_type"] == "file"
         assert d["creation_time"] == 1234567800.0
+        assert d["device_id"] == 23
 
     def test_from_dict(self):
         """Test creation from dictionary."""
@@ -72,12 +79,14 @@ class TestSourceItemState:
             "file_id": 99999,
             "item_type": "file",
             "creation_time": 1234567800.0,
+            "device_id": 23,
         }
         item = SourceItemState.from_dict(d)
         assert item.path == "test.txt"
         assert item.size == 100
         assert item.file_id == 99999
         assert item.creation_time == 1234567800.0
+        assert item.device_id == 23
 
     def test_from_dict_with_legacy_inode(self):
         """Test creation from dictionary with legacy 'inode' key."""
@@ -101,6 +110,7 @@ class TestSourceItemState:
         assert item.file_id == 0
         assert item.item_type == "file"
         assert item.creation_time is None
+        assert item.device_id == 0
 
 
 class TestDestinationItemState:
@@ -402,33 +412,78 @@ class TestSyncState:
         assert state.source_tree.size == 0
         assert state.destination_tree.size == 0
         assert state.last_sync is None
-        assert state.version == 2
+        assert state.version == 3
 
     def test_to_dict(self):
-        """Test conversion to dictionary."""
+        """New writes use only the canonical v3 schema."""
         state = SyncState(
             source_path="/home/user/sync",
             destination_path="/cloud/sync",
+            storage_id=42,
         )
-        state.synced_files = {"file1.txt", "file2.txt"}
-        state.last_sync = "2025-01-15T10:30:00"
+        state.synced_files = {"legacy.txt"}
+        state.last_sync = "2025-01-15T10:30:00+00:00"
 
-        d = state.to_dict()
-        assert d["source_path"] == "/home/user/sync"
-        assert d["destination_path"] == "/cloud/sync"
-        assert "source_tree" in d
-        assert "destination_tree" in d
-        assert d["last_sync"] == "2025-01-15T10:30:00"
-        assert set(d["synced_files"]) == {"file1.txt", "file2.txt"}
+        data = state.to_dict()
 
-        assert d["source_file_hashes"] == {}
-        assert not {
-            "local_path",
-            "remote_path",
-            "local_tree",
-            "remote_tree",
-            "local_file_hashes",
-        }.intersection(d)
+        assert data == {
+            "version": 3,
+            "source_path": "/home/user/sync",
+            "destination_path": "/cloud/sync",
+            "storage_id": 42,
+            "source_tree": {"tree": {}, "file_ids": {}},
+            "destination_tree": {"tree": {}, "ids": {}},
+            "last_sync_utc": "2025-01-15T10:30:00+00:00",
+        }
+
+    @pytest.mark.parametrize(
+        "data",
+        [
+            [],
+            {
+                "version": 3,
+                "source_path": "/source",
+                "destination_path": "/destination",
+                "storage_id": None,
+                "source_tree": [],
+                "destination_tree": {"tree": {}, "ids": {}},
+                "last_sync_utc": None,
+            },
+            {
+                "version": 3,
+                "source_path": "/source",
+                "destination_path": "/destination",
+                "storage_id": None,
+                "source_tree": {"tree": {}, "file_ids": {"invalid": {}}},
+                "destination_tree": {"tree": {}, "ids": {}},
+                "last_sync_utc": None,
+            },
+            {
+                "version": 3,
+                "source_path": "/source",
+                "destination_path": "/destination",
+                "storage_id": None,
+                "source_tree": {
+                    "tree": {"file.txt": {"path": "file.txt", "size": "bad"}},
+                    "file_ids": {},
+                },
+                "destination_tree": {"tree": {}, "ids": {}},
+                "last_sync_utc": None,
+            },
+            {
+                "version": 3,
+                "source_path": "/source",
+                "destination_path": "/destination",
+                "storage_id": None,
+                "source_tree": {"tree": {}, "file_ids": {}},
+                "destination_tree": {"tree": {}, "ids": {}},
+                "last_sync_utc": "2025-01-15T10:30:00",
+            },
+        ],
+    )
+    def test_from_dict_rejects_malformed_state(self, data):
+        with pytest.raises(StateFormatError):
+            SyncState.from_dict(data)
 
     def test_from_dict_v2(self):
         """Test creation from v2 dictionary format."""
@@ -503,6 +558,7 @@ class TestSyncState:
         state = SyncState(
             source_path="/home/user/sync",
             destination_path="/cloud/sync",
+            version=2,
         )
 
         # Add items to both trees
@@ -518,6 +574,20 @@ class TestSyncState:
 
         paths = state.get_synced_paths()
         assert paths == {"common.txt"}  # Only intersection
+
+    def test_previously_synced_paths_come_from_previous_snapshot(self):
+        state = SyncState(
+            source_path="/source",
+            destination_path="/destination",
+        )
+        state.source_tree.add_item(
+            SourceItemState("deleted-locally.txt", 100, 123456.0, 1)
+        )
+        state.destination_tree.add_item(
+            DestinationItemState("deleted-locally.txt", 100, 123456.0, 2)
+        )
+
+        assert state.previously_synced_paths == frozenset({"deleted-locally.txt"})
 
 
 class TestSyncStateManager:
@@ -541,15 +611,16 @@ class TestSyncStateManager:
         assert state is None
 
     def test_save_and_load_state(self, tmp_path):
-        """Test saving and loading state."""
+        """Test saving and loading canonical v3 state."""
         manager = SyncStateManager(state_dir=tmp_path / "state")
         local_path = tmp_path / "local"
         local_path.mkdir()
         remote_path = "/remote/path"
 
-        # Create and save state
         local_tree = SourceTree()
-        local_tree.add_item(SourceItemState("test.txt", 100, 123456.0, 99))
+        local_tree.add_item(
+            SourceItemState("test.txt", 100, 123456.0, 99, device_id=17)
+        )
         remote_tree = DestinationTree()
         remote_tree.add_item(DestinationItemState("test.txt", 100, 123456.0, 88))
 
@@ -558,55 +629,85 @@ class TestSyncStateManager:
             destination_path=remote_path,
             source_tree=local_tree,
             destination_tree=remote_tree,
-            source_file_hashes={"test.txt": "abc123"},
+            source_file_hashes={"test.txt": "legacy-hash"},
+            storage_id=17,
         )
 
-        # Load and verify
-        loaded = manager.load_state(local_path, remote_path)
+        state_file = manager._get_state_file(local_path, remote_path, storage_id=17)
+        data = json.loads(state_file.read_text())
+        loaded = manager.load_state(local_path, remote_path, storage_id=17)
+
         assert loaded is not None
+        assert loaded.version == 3
+        assert loaded.storage_id == 17
         assert loaded.source_tree.size == 1
+        assert loaded.source_tree.tree["test.txt"].device_id == 17
         assert loaded.destination_tree.size == 1
-        assert loaded.source_file_hashes["test.txt"] == "abc123"
+        assert loaded.source_file_hashes == {}
+        assert loaded.previously_synced_paths == frozenset({"test.txt"})
+        assert loaded.last_sync_utc is not None
+        assert loaded.last_sync_utc.endswith("+00:00")
+        assert set(data) == {
+            "version",
+            "source_path",
+            "destination_path",
+            "storage_id",
+            "source_tree",
+            "destination_tree",
+            "last_sync_utc",
+        }
+        assert data["version"] == 3
 
-    def test_save_state_with_synced_files_only(self, tmp_path):
-        """Test saving state with only synced_files (legacy mode)."""
+    def test_concurrent_saves_are_atomic_and_serialized(self, tmp_path):
         manager = SyncStateManager(state_dir=tmp_path / "state")
         local_path = tmp_path / "local"
         local_path.mkdir()
-        remote_path = "/remote/path"
+        barrier = threading.Barrier(8)
 
-        manager.save_state(
-            source_path=local_path,
-            destination_path=remote_path,
-            synced_files={"file1.txt", "file2.txt"},
-        )
+        def save_snapshot(index):
+            source_tree = SourceTree()
+            source_tree.add_item(
+                SourceItemState(f"file-{index}.txt", 100, float(index), index + 1)
+            )
+            destination_tree = DestinationTree()
+            destination_tree.add_item(
+                DestinationItemState(f"file-{index}.txt", 100, float(index), index + 1)
+            )
+            barrier.wait(timeout=10)
+            manager.save_state(
+                source_path=local_path,
+                destination_path="/remote/path",
+                source_tree=source_tree,
+                destination_tree=destination_tree,
+            )
 
-        loaded = manager.load_state(local_path, remote_path)
-        assert loaded is not None
-        assert "file1.txt" in loaded.synced_files
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            list(executor.map(save_snapshot, range(8)))
 
-    def test_save_state_from_trees(self, tmp_path):
-        """Test save_state_from_trees method."""
+        state = manager.load_state(local_path, "/remote/path")
+
+        assert state is not None
+        assert len(state.previously_synced_paths) == 1
+        assert next(iter(state.previously_synced_paths)).startswith("file-")
+        assert not list(manager.state_dir.glob("*.tmp"))
+        assert len(list(manager.state_dir.glob("*.lock"))) == 1
+
+    def test_save_state_with_synced_files_only_is_rejected(self, tmp_path):
+        """A v3 write requires the complete previous-snapshot trees."""
         manager = SyncStateManager(state_dir=tmp_path / "state")
         local_path = tmp_path / "local"
         local_path.mkdir()
-        remote_path = "/remote/path"
 
-        local_tree = SourceTree()
-        local_tree.add_item(SourceItemState("common.txt", 100, 123456.0, 99))
-        remote_tree = DestinationTree()
-        remote_tree.add_item(DestinationItemState("common.txt", 100, 123456.0, 88))
+        with pytest.raises(
+            ValueError, match="require source_tree and destination_tree"
+        ):
+            manager.save_state(
+                source_path=local_path,
+                destination_path="/remote/path",
+                synced_files={"file1.txt", "file2.txt"},
+            )
 
-        manager.save_state_from_trees(
-            source_path=local_path,
-            destination_path=remote_path,
-            source_tree=local_tree,
-            destination_tree=remote_tree,
-        )
-
-        loaded = manager.load_state(local_path, remote_path)
-        assert loaded is not None
-        assert "common.txt" in loaded.synced_files
+        assert manager.load_state(local_path, "/remote/path") is None
 
     def test_clear_state(self, tmp_path):
         """Test clearing state."""
@@ -616,10 +717,15 @@ class TestSyncStateManager:
         remote_path = "/remote/path"
 
         # Save state first
+        local_tree = SourceTree()
+        local_tree.add_item(SourceItemState("file.txt", 0, 0.0, 1))
+        remote_tree = DestinationTree()
+        remote_tree.add_item(DestinationItemState("file.txt", 0, 0.0, 1))
         manager.save_state(
             source_path=local_path,
             destination_path=remote_path,
-            synced_files={"file.txt"},
+            source_tree=local_tree,
+            destination_tree=remote_tree,
         )
 
         # Verify it exists
@@ -652,6 +758,49 @@ class TestSyncStateManager:
 
         state = manager.load_state(local_path, remote_path)
         assert state is None
+        state_file.write_text("[]")
+        assert manager.load_state(local_path, remote_path) is None
+
+    def test_load_state_from_v2_directory(self, tmp_path):
+        state_dir = tmp_path / "state"
+        manager = SyncStateManager(state_dir=state_dir)
+        local_path = tmp_path / "local"
+        local_path.mkdir()
+        remote_path = "/remote/path"
+        storage_id = 7
+
+        source_tree = SourceTree()
+        source_tree.add_item(SourceItemState("shared.txt", 25, 1000.0, 3))
+        source_tree.add_item(SourceItemState("source-only.txt", 12, 1000.0, 4))
+        destination_tree = DestinationTree()
+        destination_tree.add_item(DestinationItemState("shared.txt", 25, 1000.0, 8))
+        destination_tree.add_item(
+            DestinationItemState("destination-only.txt", 16, 1000.0, 9)
+        )
+        legacy_file = manager._get_v2_state_file(local_path, remote_path, storage_id)
+        legacy_file.parent.mkdir(parents=True)
+        legacy_file.write_text(
+            json.dumps(
+                {
+                    "version": 2,
+                    "source_path": str(local_path),
+                    "destination_path": remote_path,
+                    "storage_id": storage_id,
+                    "source_tree": source_tree.to_dict(),
+                    "destination_tree": destination_tree.to_dict(),
+                    "source_file_hashes": {"shared.txt": "legacy-hash"},
+                    "last_sync": "2025-01-15T10:30:00",
+                }
+            )
+        )
+
+        loaded = manager.load_state(local_path, remote_path, storage_id)
+
+        assert loaded is not None
+        assert loaded.version == 2
+        assert loaded.storage_id == storage_id
+        assert loaded.previously_synced_paths == frozenset({"shared.txt"})
+        assert loaded.source_file_hashes == {"shared.txt": "legacy-hash"}
 
     def test_load_state_with_migration(self, tmp_path):
         """Test loading state with migration from legacy directory."""
@@ -673,11 +822,11 @@ class TestSyncStateManager:
         }
         legacy_file.write_text(json.dumps(legacy_data))
 
-        # Load should work with migration
         loaded = manager.load_state(local_path, remote_path)
-        # Note: This test may or may not migrate depending on paths
-        # The state should either be loaded from current or legacy
-        assert loaded is not None or legacy_file.exists()
+
+        assert loaded is not None
+        assert loaded.version == 1
+        assert loaded.get_synced_paths() == {"legacy.txt"}
 
 
 class TestBuildTreeFromFiles:
@@ -693,6 +842,7 @@ class TestBuildTreeFromFiles:
             f.size = i * 100
             f.mtime = 1234567890.0 + i
             f.file_id = 1000 + i
+            f.device_id = i
             f.creation_time = 1234567800.0 + i
             files.append(f)
 
@@ -701,6 +851,7 @@ class TestBuildTreeFromFiles:
         assert tree.size == 3
         assert tree.get_by_path("file0.txt") is not None
         assert tree.get_by_file_id(1000) is not None
+        assert tree.tree["file0.txt"].device_id == 0
 
     def test_build_remote_tree(self):
         """Test building DestinationTree from RemoteFile objects."""

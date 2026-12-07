@@ -11,6 +11,8 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any, Optional
 
+from .constants import DEFAULT_OPERATIONS_LIMIT, DEFAULT_TRANSFERS_LIMIT
+
 logger = logging.getLogger(__name__)
 
 
@@ -30,7 +32,7 @@ class Semaphore:
         ...     pass
     """
 
-    def __init__(self, max_permits: int = 10):
+    def __init__(self, max_permits: int = DEFAULT_TRANSFERS_LIMIT):
         """Initialize semaphore with maximum permits.
 
         Args:
@@ -40,7 +42,7 @@ class Semaphore:
             raise ValueError("max_permits must be at least 1")
 
         self._max_permits = max_permits
-        self._semaphore = threading.Semaphore(max_permits)
+        self._semaphore = threading.BoundedSemaphore(max_permits)
         self._lock = threading.Lock()
         self._available = max_permits
 
@@ -123,7 +125,7 @@ class AsyncSemaphore:
             await upload_file(file)
     """
 
-    def __init__(self, max_permits: int = 10):
+    def __init__(self, max_permits: int = DEFAULT_TRANSFERS_LIMIT):
         """Initialize async semaphore with maximum permits.
 
         Args:
@@ -133,7 +135,7 @@ class AsyncSemaphore:
             raise ValueError("max_permits must be at least 1")
 
         self._max_permits = max_permits
-        self._semaphore = asyncio.Semaphore(max_permits)
+        self._semaphore = asyncio.BoundedSemaphore(max_permits)
         self._lock = asyncio.Lock()
         self._available = max_permits
 
@@ -192,8 +194,8 @@ class ConcurrencyLimits:
     """
 
     # Default limits matching filen-sync
-    DEFAULT_TRANSFERS_LIMIT = 10
-    DEFAULT_OPERATIONS_LIMIT = 20
+    DEFAULT_TRANSFERS_LIMIT = DEFAULT_TRANSFERS_LIMIT
+    DEFAULT_OPERATIONS_LIMIT = DEFAULT_OPERATIONS_LIMIT
 
     def __init__(
         self,

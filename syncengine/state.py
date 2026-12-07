@@ -20,8 +20,13 @@ Cross-platform note:
 import hashlib
 import json
 import logging
+import math
+import os
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -30,7 +35,81 @@ from .constants import DEFAULT_STATE_DIR_NAME
 logger = logging.getLogger(__name__)
 
 # State format version - increment when breaking changes are made
-STATE_VERSION = 2
+STATE_VERSION = 3
+
+
+class StateFormatError(ValueError):
+    """Raised when persisted state does not match a supported schema."""
+
+
+def _require_json_object(value: Any, field: str) -> dict[str, Any]:
+    if not isinstance(value, dict):
+        raise StateFormatError(f"{field} must be a JSON object")
+    return value
+
+
+def _require_string(value: Any, field: str) -> str:
+    if not isinstance(value, str):
+        raise StateFormatError(f"{field} must be a string")
+    return value
+
+
+def _require_integer(value: Any, field: str) -> int:
+    if type(value) is not int:
+        raise StateFormatError(f"{field} must be an integer")
+    return value
+
+
+def _require_number(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise StateFormatError(f"{field} must be a number")
+    try:
+        number = float(value)
+    except OverflowError as error:
+        raise StateFormatError(f"{field} must be finite") from error
+    if not math.isfinite(number):
+        raise StateFormatError(f"{field} must be finite")
+    return number
+
+
+def _optional_number(value: Any, field: str) -> Optional[float]:
+    if value is None:
+        return None
+    return _require_number(value, field)
+
+
+def _optional_integer(value: Any, field: str) -> Optional[int]:
+    if value is None:
+        return None
+    return _require_integer(value, field)
+
+
+def _parse_index_key(value: Any, field: str) -> int:
+    if not isinstance(value, str):
+        raise StateFormatError(f"{field} keys must be strings")
+    try:
+        return int(value)
+    except ValueError as error:
+        raise StateFormatError(f"{field} key {value!r} is not an integer") from error
+
+
+def _require_timestamp(value: Any, field: str, *, utc: bool = False) -> Optional[str]:
+    if value is None:
+        return None
+    timestamp = _require_string(value, field)
+    if utc:
+        iso_timestamp = (
+            timestamp[:-1] + "+00:00" if timestamp.endswith("Z") else timestamp
+        )
+        try:
+            parsed = datetime.fromisoformat(iso_timestamp)
+        except ValueError as error:
+            raise StateFormatError(f"{field} must be an ISO-8601 timestamp") from error
+        if parsed.tzinfo is None or parsed.utcoffset() != timezone.utc.utcoffset(
+            parsed
+        ):
+            raise StateFormatError(f"{field} must be timezone-aware UTC")
+    return timestamp
 
 
 @dataclass
@@ -62,6 +141,9 @@ class SourceItemState:
     creation_time: Optional[float] = None
     """Creation time (Unix timestamp) if available"""
 
+    device_id: int = 0
+    """Filesystem device identifier used with file_id for identity."""
+
     def to_dict(self) -> dict[str, Any]:
         """Convert to dictionary for JSON serialization."""
         return {
@@ -71,19 +153,29 @@ class SourceItemState:
             "file_id": self.file_id,
             "item_type": self.item_type,
             "creation_time": self.creation_time,
+            "device_id": self.device_id,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SourceItemState":
-        """Create from dictionary."""
+        """Create from a validated dictionary."""
+        data = _require_json_object(data, "source item")
         return cls(
-            path=data.get("path", ""),
-            size=data.get("size", 0),
-            mtime=data.get("mtime", 0.0),
-            # Support both 'file_id' and legacy 'inode' key for backward compatibility
-            file_id=data.get("file_id", data.get("inode", 0)),
-            item_type=data.get("item_type", "file"),
-            creation_time=data.get("creation_time"),
+            path=_require_string(data.get("path", ""), "source item path"),
+            size=_require_integer(data.get("size", 0), "source item size"),
+            mtime=_require_number(data.get("mtime", 0.0), "source item mtime"),
+            file_id=_require_integer(
+                data.get("file_id", data.get("inode", 0)), "source item file_id"
+            ),
+            item_type=_require_string(
+                data.get("item_type", "file"), "source item item_type"
+            ),
+            creation_time=_optional_number(
+                data.get("creation_time"), "source item creation_time"
+            ),
+            device_id=_require_integer(
+                data.get("device_id", 0), "source item device_id"
+            ),
         )
 
 
@@ -125,15 +217,21 @@ class DestinationItemState:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DestinationItemState":
-        """Create from dictionary."""
+        """Create from a validated dictionary."""
+        data = _require_json_object(data, "destination item")
         return cls(
-            path=data.get("path", ""),
-            size=data.get("size", 0),
-            mtime=data.get("mtime"),
-            # Support both 'id' and legacy 'uuid' key for backward compatibility
-            id=data.get("id", data.get("uuid", 0)),
-            item_type=data.get("item_type", "file"),
-            file_hash=data.get("file_hash", ""),
+            path=_require_string(data.get("path", ""), "destination item path"),
+            size=_require_integer(data.get("size", 0), "destination item size"),
+            mtime=_optional_number(data.get("mtime"), "destination item mtime"),
+            id=_require_integer(
+                data.get("id", data.get("uuid", 0)), "destination item id"
+            ),
+            item_type=_require_string(
+                data.get("item_type", "file"), "destination item item_type"
+            ),
+            file_hash=_require_string(
+                data.get("file_hash", ""), "destination item file_hash"
+            ),
         )
 
 
@@ -185,14 +283,24 @@ class SourceTree:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SourceTree":
-        """Create from dictionary."""
-        tree_data = data.get("tree", {})
-        # Support both 'file_ids' and legacy 'inodes' key for backward compatibility
-        file_ids_data = data.get("file_ids", data.get("inodes", {}))
+        """Create from a validated dictionary."""
+        data = _require_json_object(data, "source tree")
+        tree_data = _require_json_object(data.get("tree", {}), "source tree.tree")
+        file_ids_data = _require_json_object(
+            data.get("file_ids", data.get("inodes", {})), "source tree.file_ids"
+        )
         return cls(
-            tree={k: SourceItemState.from_dict(v) for k, v in tree_data.items()},
+            tree={
+                _require_string(path, "source tree path"): SourceItemState.from_dict(
+                    item
+                )
+                for path, item in tree_data.items()
+            },
             file_ids={
-                int(k): SourceItemState.from_dict(v) for k, v in file_ids_data.items()
+                _parse_index_key(
+                    key, "source tree file_ids"
+                ): SourceItemState.from_dict(item)
+                for key, item in file_ids_data.items()
             },
         )
 
@@ -245,114 +353,177 @@ class DestinationTree:
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DestinationTree":
-        """Create from dictionary."""
-        tree_data = data.get("tree", {})
-        # Support both 'ids' and legacy 'uuids' key for backward compatibility
-        ids_data = data.get("ids", data.get("uuids", {}))
+        """Create from a validated dictionary."""
+        data = _require_json_object(data, "destination tree")
+        tree_data = _require_json_object(data.get("tree", {}), "destination tree.tree")
+        ids_data = _require_json_object(
+            data.get("ids", data.get("uuids", {})), "destination tree.ids"
+        )
         return cls(
-            tree={k: DestinationItemState.from_dict(v) for k, v in tree_data.items()},
+            tree={
+                _require_string(
+                    path, "destination tree path"
+                ): DestinationItemState.from_dict(item)
+                for path, item in tree_data.items()
+            },
             ids={
-                int(k): DestinationItemState.from_dict(v) for k, v in ids_data.items()
+                _parse_index_key(
+                    key, "destination tree ids"
+                ): DestinationItemState.from_dict(item)
+                for key, item in ids_data.items()
             },
         )
 
 
 @dataclass
 class SyncState:
-    """Represent persisted state for a previously synchronized pair.
+    """Represent the previous synchronized snapshot for a sync pair.
 
-    Version 2 writes canonical ``source_*`` and ``destination_*`` keys. Readers
-    also accept legacy ``local_path``, ``remote_path``, ``local_tree``,
-    ``remote_tree``, and ``local_file_hashes`` aliases, plus version 1
-    ``synced_files`` state. The paths-only ``synced_files`` field remains in v2
-    for callers of the legacy save API. ``source_file_hashes`` is caller-managed
-    persistence metadata; SyncEngine does not calculate or consume it.
+    Version 3 writes canonical source/destination trees and keeps v1/v2 fields
+    readable only for migration.
     """
 
     source_path: str
-    """Source directory path that was synced"""
-
     destination_path: str
-    """Destination path that was synced"""
-
     source_tree: SourceTree = field(default_factory=SourceTree)
-    """Full source tree with path and file_id indexes"""
-
     destination_tree: DestinationTree = field(default_factory=DestinationTree)
-    """Full destination tree with path and ID indexes"""
-
-    source_file_hashes: dict[str, str] = field(default_factory=dict)
-    """Caller-managed content hashes, persisted but not maintained by SyncEngine."""
-
-    last_sync: Optional[str] = None
-    """ISO timestamp of last successful sync"""
-
+    storage_id: Optional[int] = None
+    last_sync_utc: Optional[str] = None
     version: int = STATE_VERSION
-    """State format version"""
+    source_file_hashes: dict[str, str] = field(default_factory=dict, repr=False)
+    synced_files: set[str] = field(default_factory=set, repr=False)
 
-    # Legacy field for backward compatibility
-    synced_files: set[str] = field(default_factory=set)
-    """Set of relative paths (legacy, for backward compatibility)"""
+    @property
+    def last_sync(self) -> Optional[str]:
+        """Legacy alias for the canonical UTC timestamp."""
+        return self.last_sync_utc
+
+    @last_sync.setter
+    def last_sync(self, value: Optional[str]) -> None:
+        self.last_sync_utc = value
+
+    @property
+    def previously_synced_paths(self) -> frozenset[str]:
+        """Paths present in both trees of the previous successful snapshot."""
+        if self.version == 1:
+            return frozenset(self.synced_files)
+        return frozenset(
+            self.source_tree.tree.keys() & self.destination_tree.tree.keys()
+        )
 
     def to_dict(self) -> dict[str, Any]:
-        """Serialize the canonical v2 state representation."""
+        """Serialize the canonical v3 state representation."""
         return {
-            "version": self.version,
+            "version": STATE_VERSION,
             "source_path": self.source_path,
             "destination_path": self.destination_path,
+            "storage_id": self.storage_id,
             "source_tree": self.source_tree.to_dict(),
             "destination_tree": self.destination_tree.to_dict(),
-            "source_file_hashes": self.source_file_hashes,
-            "last_sync": self.last_sync,
-            "synced_files": sorted(self.synced_files),
+            "last_sync_utc": self.last_sync_utc,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "SyncState":
-        """Create SyncState from dictionary."""
-        version = data.get("version", 1)
+        """Read v1/v2 legacy state or the canonical v3 representation."""
+        data = _require_json_object(data, "sync state")
+        version = data.get("version")
+        if version is None:
+            version = 2 if "source_tree" in data or "local_tree" in data else 1
+        if (
+            isinstance(version, bool)
+            or not isinstance(version, int)
+            or version not in {1, 2, 3}
+        ):
+            raise StateFormatError(f"unsupported sync state version: {version!r}")
 
-        # Handle legacy v1 format (just synced_files)
-        if version == 1 or ("source_tree" not in data and "local_tree" not in data):
-            return cls(
-                source_path=data.get("source_path", data.get("local_path", "")),
-                destination_path=data.get(
-                    "destination_path", data.get("remote_path", "")
-                ),
-                synced_files=set(data.get("synced_files", [])),
-                last_sync=data.get("last_sync"),
-                version=1,
+        if version == 3:
+            required_fields = {
+                "source_path",
+                "destination_path",
+                "storage_id",
+                "source_tree",
+                "destination_tree",
+                "last_sync_utc",
+            }
+            missing_fields = required_fields - data.keys()
+            if missing_fields:
+                raise StateFormatError(
+                    f"v3 sync state is missing fields: {sorted(missing_fields)}"
+                )
+            source_path = _require_string(data["source_path"], "source_path")
+            destination_path = _require_string(
+                data["destination_path"], "destination_path"
+            )
+            storage_id = _optional_integer(data["storage_id"], "storage_id")
+            last_sync_utc = _require_timestamp(
+                data["last_sync_utc"], "last_sync_utc", utc=True
+            )
+            source_tree_data = data["source_tree"]
+            destination_tree_data = data["destination_tree"]
+            source_hashes: dict[str, str] = {}
+        else:
+            source_path = _require_string(
+                data.get("source_path", data.get("local_path", "")), "source_path"
+            )
+            destination_path = _require_string(
+                data.get("destination_path", data.get("remote_path", "")),
+                "destination_path",
+            )
+            storage_id = _optional_integer(data.get("storage_id"), "storage_id")
+            last_sync_utc = _require_timestamp(
+                data.get("last_sync_utc", data.get("last_sync")), "last_sync"
             )
 
-        # Handle v2 format with full trees (support both old and new keys)
-        source_tree_data = data.get("source_tree", data.get("local_tree", {}))
-        dest_tree_data = data.get("destination_tree", data.get("remote_tree", {}))
-        source_hashes = data.get(
-            "source_file_hashes", data.get("local_file_hashes", {})
-        )
+            if version == 1:
+                synced_data = data.get("synced_files", [])
+                if not isinstance(synced_data, list):
+                    raise StateFormatError("synced_files must be a JSON array")
+                synced_files = {
+                    _require_string(path, "synced_files entry") for path in synced_data
+                }
+                return cls(
+                    source_path=source_path,
+                    destination_path=destination_path,
+                    storage_id=storage_id,
+                    last_sync_utc=last_sync_utc,
+                    version=1,
+                    synced_files=synced_files,
+                )
 
-        return cls(
-            source_path=data.get("source_path", data.get("local_path", "")),
-            destination_path=data.get("destination_path", data.get("remote_path", "")),
+            source_tree_data = data.get("source_tree", data.get("local_tree"))
+            destination_tree_data = data.get(
+                "destination_tree", data.get("remote_tree")
+            )
+            if source_tree_data is None or destination_tree_data is None:
+                raise StateFormatError("v2 sync state requires both trees")
+            source_hashes_data = _require_json_object(
+                data.get("source_file_hashes", data.get("local_file_hashes", {})),
+                "source_file_hashes",
+            )
+            source_hashes = {
+                _require_string(path, "source_file_hashes key"): _require_string(
+                    value, "source_file_hashes value"
+                )
+                for path, value in source_hashes_data.items()
+            }
+
+        state = cls(
+            source_path=source_path,
+            destination_path=destination_path,
             source_tree=SourceTree.from_dict(source_tree_data),
-            destination_tree=DestinationTree.from_dict(dest_tree_data),
-            source_file_hashes=source_hashes,
-            last_sync=data.get("last_sync"),
+            destination_tree=DestinationTree.from_dict(destination_tree_data),
+            storage_id=storage_id,
+            last_sync_utc=last_sync_utc,
             version=version,
-            synced_files=set(data.get("synced_files", [])),
+            source_file_hashes=source_hashes,
         )
+        state.synced_files = set(state.previously_synced_paths)
+        return state
 
     def get_synced_paths(self) -> set[str]:
-        """Get all synced paths (for backward compatibility).
-
-        Returns paths that exist in both source and destination trees.
-        """
-        if self.version == 1:
-            return self.synced_files
-
-        source_paths = set(self.source_tree.tree.keys())
-        destination_paths = set(self.destination_tree.tree.keys())
-        return source_paths & destination_paths
+        """Return previously synced paths for legacy strategy callers."""
+        return set(self.previously_synced_paths)
 
 
 class SyncStateManager:
@@ -421,6 +592,43 @@ class SyncStateManager:
         key = self._get_state_key(source_path, destination_path, storage_id)
         return self.state_dir / f"{key}.json"
 
+    @contextmanager
+    def _lock_state_file(self, state_file: Path) -> Iterator[None]:
+        """Lock this state file while replacing its snapshot."""
+        lock_path = state_file.with_suffix(".lock")
+        with open(lock_path, "a+b") as lock_file:
+            if os.name == "nt":
+                import msvcrt
+
+                lock_file.seek(0, os.SEEK_END)
+                if lock_file.tell() == 0:
+                    lock_file.write(b"\0")
+                    lock_file.flush()
+                lock_file.seek(0)
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_LOCK, 1)  # type: ignore[attr-defined]
+                try:
+                    yield
+                finally:
+                    lock_file.seek(0)
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+    def _get_v2_state_file(
+        self,
+        source_path: Path,
+        destination_path: str,
+        storage_id: Optional[int] = None,
+    ) -> Path:
+        key = self._get_state_key(source_path, destination_path, storage_id)
+        return self._legacy_dir / "v2" / f"{key}.json"
+
     def _get_legacy_state_file(self, source_path: Path, destination_path: str) -> Path:
         """Get legacy state file path (for migration)."""
         key = self._get_state_key(source_path, destination_path)
@@ -434,7 +642,7 @@ class SyncStateManager:
     ) -> Optional[SyncState]:
         """Load sync state for a sync pair.
 
-        Automatically migrates from v1 format if needed.
+        Loads v1 and v2 state when no v3 snapshot exists.
 
         Args:
             source_path: Source directory path
@@ -446,6 +654,9 @@ class SyncStateManager:
         """
         state_file = self._get_state_file(source_path, destination_path, storage_id)
         legacy_file = self._get_legacy_state_file(source_path, destination_path)
+        legacy_v2_file = self._get_v2_state_file(
+            source_path, destination_path, storage_id
+        )
 
         # Try current version first
         if state_file.exists():
@@ -460,11 +671,31 @@ class SyncStateManager:
                     f"items from {state.last_sync}"
                 )
                 return state
-            except (json.JSONDecodeError, KeyError) as e:
+            except (json.JSONDecodeError, StateFormatError, UnicodeError, OSError) as e:
                 logger.warning(f"Failed to load sync state: {e}")
                 return None
 
-        # Try legacy v1 format for migration
+        # Try legacy state files for migration
+        # Try the v2 directory before the v1 root-level state file.
+        if legacy_v2_file.exists() and legacy_v2_file != state_file:
+            try:
+                with open(legacy_v2_file, encoding="utf-8") as f:
+                    data = json.load(f)
+                state = SyncState.from_dict(data)
+                logger.info(
+                    "Migrated v2 sync state with "
+                    f"{len(state.get_synced_paths())} synced paths"
+                )
+                return state
+            except (
+                json.JSONDecodeError,
+                StateFormatError,
+                UnicodeError,
+                OSError,
+            ) as error:
+                logger.warning(f"Failed to load v2 sync state: {error}")
+                return None
+
         if legacy_file.exists() and legacy_file != state_file:
             try:
                 with open(legacy_file, encoding="utf-8") as f:
@@ -474,12 +705,27 @@ class SyncStateManager:
                     f"Migrated legacy sync state with {len(state.synced_files)} files"
                 )
                 return state
-            except (json.JSONDecodeError, KeyError) as e:
+            except (json.JSONDecodeError, StateFormatError, UnicodeError, OSError) as e:
                 logger.warning(f"Failed to load legacy sync state: {e}")
                 return None
 
         logger.debug(f"No sync state found at {state_file}")
         return None
+
+    @staticmethod
+    def _fsync_directory(directory: Path) -> None:
+        if os.name != "posix":
+            return
+        descriptor: Optional[int] = None
+        try:
+            flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+            descriptor = os.open(directory, flags)
+            os.fsync(descriptor)
+        except OSError as error:
+            logger.debug("Could not fsync state directory %s: %s", directory, error)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
 
     def save_state(
         self,
@@ -491,40 +737,45 @@ class SyncStateManager:
         source_file_hashes: Optional[dict[str, str]] = None,
         storage_id: Optional[int] = None,
     ) -> None:
-        """Save sync state for a sync pair.
+        """Save canonical v3 state using atomic, serialized replacement.
 
-        Args:
-            source_path: Source directory path
-            destination_path: Destination path
-            synced_files: Set of relative paths (legacy, optional)
-            source_tree: Full source tree state
-            destination_tree: Full destination tree state
-            source_file_hashes: Caller-managed content hashes persisted with state
-            storage_id: Optional storage ID to differentiate between storages
+        Concurrent saves for one pair are serialized; the last saved snapshot wins.
         """
+        if source_tree is None or destination_tree is None:
+            raise ValueError("State v3 writes require source_tree and destination_tree")
+
         state = SyncState(
             source_path=str(source_path.resolve()),
             destination_path=destination_path,
-            source_tree=source_tree or SourceTree(),
-            destination_tree=destination_tree or DestinationTree(),
-            source_file_hashes=source_file_hashes or {},
-            synced_files=synced_files or set(),
-            last_sync=datetime.now().isoformat(),
+            source_tree=source_tree,
+            destination_tree=destination_tree,
+            storage_id=storage_id,
+            last_sync_utc=datetime.now(timezone.utc).isoformat(),
             version=STATE_VERSION,
+            source_file_hashes=source_file_hashes or {},
         )
-
-        # If only synced_files provided (backward compat), populate trees
-        if synced_files and not source_tree and not destination_tree:
-            state.synced_files = synced_files
+        state.synced_files = set(state.previously_synced_paths)
 
         state_file = self._get_state_file(source_path, destination_path, storage_id)
-
+        tmp_file: Optional[Path] = None
         try:
-            # Write atomically using temp file
-            tmp_file = state_file.with_suffix(".tmp")
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(state.to_dict(), f, indent=2)
-            tmp_file.replace(state_file)
+            with self._lock_state_file(state_file):
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=state_file.parent,
+                    prefix=f".{state_file.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as state_temp:
+                    temp_path = Path(state_temp.name)
+                    tmp_file = temp_path
+                    json.dump(state.to_dict(), state_temp, indent=2)
+                    state_temp.flush()
+                    os.fsync(state_temp.fileno())
+                os.replace(temp_path, state_file)
+                tmp_file = None
+                self._fsync_directory(state_file.parent)
 
             logger.debug(
                 f"Saved sync state v{STATE_VERSION} with "
@@ -532,48 +783,14 @@ class SyncStateManager:
                 f"{state.destination_tree.size} destination "
                 f"items to {state_file}"
             )
-        except OSError as e:
-            logger.warning(f"Failed to save sync state: {e}")
-            # Clean up temp file if it exists
-            tmp_file = state_file.with_suffix(".tmp")
-            if tmp_file.exists():
-                tmp_file.unlink()
-
-    def save_state_from_trees(
-        self,
-        source_path: Path,
-        destination_path: str,
-        source_tree: SourceTree,
-        destination_tree: DestinationTree,
-        source_file_hashes: Optional[dict[str, str]] = None,
-        storage_id: Optional[int] = None,
-    ) -> None:
-        """Save sync state with full tree information.
-
-        This is the preferred method for v2 state format.
-
-        Args:
-            source_path: Source directory path
-            destination_path: Destination path
-            source_tree: Full source tree state
-            destination_tree: Full destination tree state
-            source_file_hashes: Caller-managed content hashes persisted with state
-            storage_id: Optional storage ID to differentiate between storages
-        """
-        # Also compute synced_files for backward compatibility
-        source_paths = set(source_tree.tree.keys())
-        destination_paths = set(destination_tree.tree.keys())
-        synced_files = source_paths & destination_paths
-
-        self.save_state(
-            source_path=source_path,
-            destination_path=destination_path,
-            synced_files=synced_files,
-            source_tree=source_tree,
-            destination_tree=destination_tree,
-            source_file_hashes=source_file_hashes,
-            storage_id=storage_id,
-        )
+        except OSError as error:
+            logger.warning(f"Failed to save sync state: {error}")
+        finally:
+            if tmp_file is not None:
+                try:
+                    tmp_file.unlink()
+                except FileNotFoundError:
+                    pass
 
     def clear_state(
         self, source_path: Path, destination_path: str, storage_id: Optional[int] = None
@@ -627,6 +844,7 @@ def build_source_tree_from_files(source_files: list) -> SourceTree:
             mtime=source_file.mtime,
             file_id=source_file.file_id,
             item_type="file",
+            device_id=source_file.device_id,
             creation_time=source_file.creation_time,
         )
         tree.add_item(item)

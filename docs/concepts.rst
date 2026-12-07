@@ -34,6 +34,6 @@ Ignore files and CLI patterns support a gitignore-like subset, including comment
 Operation results
 -----------------
 
-``sync_pair()`` preserves its dictionary return contract. Counts are based on operation outcomes, so failed and cancelled operations are not reported as successful uploads, downloads, deletes, or renames. Dry-run counts describe planned operations.
+``sync_pair()`` returns :class:`~syncengine.SyncResult`, which preserves read-only counter mapping access. Counts are based on operation outcomes, so failed and cancelled operations are not reported as successful uploads, downloads, deletes, or renames. Dry-run counts describe planned operations.
 
-Storage adapter failures should use the typed exceptions in :mod:`syncengine.protocols`. Only typed transient failures are retried; rate-limit errors can provide a ``retry_after`` delay.
+Storage adapter failures should use the typed exceptions documented in :doc:`protocols`. Only typed transient failures are retried; rate-limit errors can provide a ``retry_after`` delay.

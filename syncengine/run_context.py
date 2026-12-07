@@ -8,15 +8,19 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Callable, Optional
 
-from .comparator import FileComparator
 from .constants import (
     DEFAULT_BATCH_SIZE,
     DEFAULT_CHUNK_SIZE,
     DEFAULT_MULTIPART_THRESHOLD,
 )
+from .execution_service import SyncExecutionService
 from .pair import SyncPair
+from .planner import SyncPlanner
 from .progress import SyncProgressTracker
+from .remote_tree import RemoteTreeService
+from .reporter import SyncReporter
 from .scanner import DirectoryScanner
+from .scanner_service import SyncScannerService
 from .state import SyncStateManager
 
 if TYPE_CHECKING:
@@ -59,7 +63,11 @@ class SyncRunContext:
     pair: SyncPair
     options: SyncRunOptions
     scanner: DirectoryScanner
-    state_manager: SyncStateManager
+    state_repository: SyncStateManager
+    planner: SyncPlanner
+    execution: SyncExecutionService
+    reporter: SyncReporter
+    remote_tree: RemoteTreeService
+    scanner_service: SyncScannerService
     progress: Optional[SyncProgressTracker] = None  # noqa: UP045
-    comparator: Optional[FileComparator] = None  # noqa: UP045
     user_set_initial_sync_preference: bool = False

@@ -3,7 +3,7 @@
 from unittest.mock import MagicMock
 
 from syncengine.protocols import (
-    LEGACY_STORAGE_CAPABILITIES,
+    UNKNOWN_STORAGE_CAPABILITIES,
     DefaultOutputHandler,
     NullProgressBarContext,
     NullProgressBarFactory,
@@ -306,10 +306,14 @@ class TestProtocolConformance:
 
         assert isinstance(entry, DownloadIdentifierProtocol)
 
-    def test_legacy_storage_capabilities_are_used_when_adapter_omits_them(self):
+    def test_unknown_storage_capabilities_are_conservative(self):
         client = MagicMock()
 
-        assert get_storage_capabilities(client) == LEGACY_STORAGE_CAPABILITIES
+        assert get_storage_capabilities(client) == UNKNOWN_STORAGE_CAPABILITIES
+        assert not get_storage_capabilities(client).content_hash
+        assert not get_storage_capabilities(client).modification_time
+        assert not get_storage_capabilities(client).stable_entry_id
+        assert not get_storage_capabilities(client).move
 
     def test_adapter_can_expose_explicit_storage_capabilities(self):
         capabilities = StorageCapabilities(
