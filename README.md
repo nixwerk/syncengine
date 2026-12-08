@@ -1,3 +1,7 @@
+[![PyPI - Version](https://img.shields.io/pypi/v/syncengine)](https://pypi.org/project/syncengine/)
+![PyPI - Python Version](https://img.shields.io/pypi/pyversions/syncengine)
+![PyPI - Downloads](https://img.shields.io/pypi/dm/syncengine)
+
 # syncengine
 
 `syncengine` synchronizes a local source directory with a destination provided by a
