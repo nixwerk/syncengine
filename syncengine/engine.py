@@ -288,7 +288,7 @@ class SyncEngine:
         Returns:
             SyncResult with read-only mapping access to its statistics
 
-        Examples (illustrative; see docs/quickstart.rst for executable setup):
+        Examples (illustrative; see docs/quickstart.md for executable setup):
             engine = SyncEngine(
                 client=storage_client,
                 entries_manager_factory=entries_manager_factory,

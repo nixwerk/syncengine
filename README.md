@@ -17,7 +17,7 @@ pip install syncengine
 ## Quick start
 
 The adapter variables below are supplied by your storage integration. See
-[Storage protocols](docs/protocols.rst) for the required methods. This example shows the
+[Storage protocols](docs/protocols.md) for the required methods. This example shows the
 public API shape, not a built-in adapter.
 
 ```python
@@ -97,6 +97,6 @@ ruff check .
 ruff format --check .
 ```
 
-See the [quickstart](docs/quickstart.rst), [API reference](docs/api_reference.rst),
-[storage protocols](docs/protocols.rst), and [sync modes](docs/sync_modes.rst) for
-details. For breaking changes, see the [0.4 migration guide](docs/migration_0_4.rst).
+See the [quickstart](docs/quickstart.md), [API reference](docs/api_reference.md),
+[storage protocols](docs/protocols.md), and [sync modes](docs/sync_modes.md) for
+details. For breaking changes, see the [0.4 migration guide](docs/migration_0_4.md).
