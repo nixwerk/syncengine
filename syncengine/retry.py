@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Callable
+from collections.abc import Callable
 
 from .constants import DEFAULT_MAX_RETRIES, DEFAULT_RETRY_DELAY
 from .protocols import StorageRateLimitError, StorageTransientError

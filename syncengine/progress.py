@@ -6,9 +6,10 @@ by the CLI layer, keeping the sync engine UI-agnostic.
 """
 
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
-from typing import Callable, Optional
+from typing import Optional
 
 
 class SyncProgressEvent(Enum):

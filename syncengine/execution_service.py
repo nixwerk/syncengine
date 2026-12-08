@@ -1,7 +1,7 @@
 """Execution operations exposed to synchronization strategies."""
 
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Callable
 
 from .results import SyncResult
 

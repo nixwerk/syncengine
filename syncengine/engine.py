@@ -7,9 +7,10 @@ for storage-agnostic operation.
 
 import logging
 import time
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Optional
+from typing import TYPE_CHECKING, Optional
 
 from .comparator import SyncAction, SyncDecision
 from .concurrency import ConcurrencyLimits, SyncPauseController

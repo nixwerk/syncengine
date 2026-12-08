@@ -8,11 +8,11 @@ any class that implements the required methods will be compatible without
 needing to explicitly inherit from these protocols.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Optional, Protocol, runtime_checkable
+from typing import Any, Optional, Protocol, runtime_checkable
 
 
 class StorageError(Exception):

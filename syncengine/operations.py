@@ -1,9 +1,10 @@
 """Sync operations wrapper for unified upload/download interface."""
 
 import shutil
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from .constants import (
     DEFAULT_CHUNK_SIZE,

@@ -61,7 +61,7 @@ def _require_integer(value: Any, field: str) -> int:
 
 
 def _require_number(value: Any, field: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    if isinstance(value, bool) or not isinstance(value, int | float):
         raise StateFormatError(f"{field} must be a number")
     try:
         number = float(value)
