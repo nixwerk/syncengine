@@ -91,14 +91,14 @@ pip install syncengine
 Or for development:
 
 ```bash
-git clone https://github.com/holgern/syncengine
+git clone https://github.com/nixwerk/syncengine
 cd syncengine
 pip install -e .
 ```
 
 ### Requirements
 
-- Python 3.9 or higher
+- Python 3.10 or higher
 - No required dependencies (storage clients may have their own dependencies)
 
 ## License
